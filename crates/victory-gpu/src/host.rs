@@ -2394,9 +2394,11 @@ fn give_chunks(chunks: Vec<(Chunk, u64)>) {
 pub(crate) static SPARE_TRIMMED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 /// Drops the spare scratch chunks kept idle: when host memory is pressured,
-/// and when an upload buffer is refused for want of memory
-/// ([`Host::upload_buffer`]). The bytes freed.
-fn trim_spare_chunks() -> u64 {
+/// when an upload buffer is refused for want of memory ([`Host::upload_buffer`]),
+/// and when an XMem commit hits the commit limit (the HLE frees these host
+/// pages before retrying the commit). The bytes freed; zero if the pool was
+/// already empty.
+pub fn trim_spare_chunks() -> u64 {
     let freed: Vec<(Chunk, u64)> = {
         let mut spare = SPARE.lock().unwrap_or_else(|e| e.into_inner());
         if spare.kept.is_empty() {

@@ -1,5 +1,103 @@
 # VIctory on NVIDIA
 
+## This fork: RTX 3060 Ti 8 GB, branch `nvidia-3060ti`
+
+This repository is a personal fork of
+[`trustno1-coder/VIctory-NVIDIA`](https://github.com/trustno1-coder/VIctory-NVIDIA) (the NVIDIA build
+line of the open-source VIctory compatibility layer), tuned for one machine and published as a
+record of what was measured there:
+
+| | |
+|---|---|
+| CPU | Intel Core i5-10600 (6 cores / 12 threads) |
+| RAM | 32 GB |
+| GPU | NVIDIA GeForce RTX 3060 Ti, **8 GB VRAM** |
+| Driver | 621.40 |
+| OS | Windows 11 |
+| Profile | Xbox Series X, render **1920×1080**, output 2560×1440, **DLSS quality**, frame generation **off** |
+
+Everything below is about that rig only: an 8 GB card and a 6-core CPU behave differently from the
+16–24 GB cards most reports in the upstream channels use.
+
+### What is tuned for an 8 GB card
+
+- **Texture bundle** (environment only, no F1 row): `VICTORY_TEXTURE_CATCHUP=1`,
+  `VICTORY_TEXTURE_STAGE_MS=64`, `VICTORY_EARLY_TEXTURES_MS=32`, plus PR #1497's
+  `VICTORY_DUE_INDEX=1` (the texture queue is indexed by the frame the data is due, not by arrival).
+- **The base's own VRAM budget is left alone**: `line_for = budget − max(768 MiB, 5 %)`,
+  render-target reserve 3 072 MiB, `room_percent` 90 %. The older "8 GB tuning" of the previous port
+  (room 94 %, reserve `budget/4`) was measured at **2.2–2.5× worse frame time** on this base
+  (HANDOFF §44.2) and was reverted; do not raise the room line.
+- **Ports kept in this fork** on top of upstream: #1014 (GPU-read-only UAV sub-ranges are subtracted
+  from the write tracking), #1038 (write-watch of large `XMem` blocks), #1118 (`XMem` commit retried
+  after spare buffers are trimmed), the host-barrier flag mask (M12), and #1497.
+- **Switches for a 6-core / 32-lane host** (F1 menu, see below): water light **off**
+  (the 64-lane tiled water light costs ≈15 ms a frame on a 32-lane host), thin command lists **off**
+  (the recording threads lose frames on 6 cores), early depth **on**, the decal/heat-haze leave-out
+  list, the light FPS line **on**; `--no-framegen-ready` always (an RTX 30 cannot do DLSS frame
+  generation, and keeping 1.5–2 GB ready for it only hurts the 8 GB budget).
+- **Never** build pipelines offline (`victory translate --pipelines`, `victory preload`): on driver
+  621.40 prebuilt PSOs draw wrong lighting passes. The pipeline library is made by the runs themselves;
+  only the *shader* cache is prepared offline (`victory shaders`).
+
+### Measured on this rig (driver 621.40, same-scene A/B)
+
+| What | Result |
+|---|---|
+| Paired same-session A/B, previous build vs the current one, equal `draws`, 480 s runs | **90.2 → 79.6 ms p50 (−11.1 %)**, 0 frames over 150 ms in both new runs |
+| 750 s control run (gameplay window 570–750 s) | **80.1 ms p50, 12 fps p50**, 4 435 draws p50, **VRAM peak 7 626 MB**, 0 crashes |
+| 466 s manual session in the city (heavy scene at the safehouse) | 7 fps p50 / 136.7 ms p50 at 9 943 draws p50, VRAM peak 7 620 MB, 0 crashes |
+| `VICTORY_DUE_INDEX=1` (PR #1497) on an RTX 3060 | queue-lock waits −18 %, fps +5.4–7.4 %, hitching frames −41 % |
+| `#1038` (write-watch of large `XMem` blocks) on this 8 GB profile | ≈6–10 % less frame time and no ≥150 ms stops |
+| `#1014` (GPU-read-only UAV ranges) | planning `card_steps` 10.4 → 4.4 ms, fills/frame 3 906 → 2 586 |
+
+The city at 10 000–13 000 `draws` is still the worst case: 7–13 fps, and this is the honest state of
+the fork — the port is not at 30 fps on an 8 GB card.
+
+### Build, warm the shader cache, run, measure
+
+```powershell
+# 1. build (from the repository root)
+cargo build --release -p victory
+
+# 2. once per change that affects shaders: translate every shader into the cache (minutes).
+#    Pipelines are NOT built here; the runs build them (see above).
+$env:VICTORY_HOST_WAVE = '32'
+$env:VICTORY_VIEW_LIMIT = '999999'
+.\target\release\victory.exe shaders 'C:\GTA6_Files\shaders.rpf' --jobs 12
+
+# 3. play (interactive, F1 menu, no time limit, never overwrites your F1 settings file)
+powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\3060ti\launch-game.ps1
+
+# 4. measure quietly in the background (750 s, same-scene saves snapshot, no window tricks)
+powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\3060ti\run-road.ps1 `
+    -Logs D:\measure\r28-a -Seconds 750 -WindowFrom 570 -SaveSnapshot D:\saves\snapshot
+```
+
+The first run after a change that affects shaders is a **warm-up run**: pipelines are being built,
+it stutters and can draw black; it is not a measurement run. The scripts above keep the title window
+compact and in the normal z-order (no always-on-top, no injected physical input); `run-road.ps1`
+drives the menus only through the layer's own `VICTORY_KEYS` injection.
+
+### Recommended F1 menu settings (the file is the user's; the launcher never overwrites it)
+
+`CONSOLE = SERIES X` · `PICTURE = 1920X1080 TO 2560X1440` · `DLSS = QUALITY` ·
+`FRAME GENERATION = OFF` · `WATER LIGHT = OFF` · `THIN LISTS = OFF` · `EARLY DEPTH = ON` ·
+`LEAVE OUT = default list` · `PORT CONSTANTS = OFF` · `BVH BUILDER = OFF` · `FPS LINE = ON`.
+
+The settings file is `%LOCALAPPDATA%\victory\victory-settings.txt`; its `VICTORY_MENU_*` rows are
+applied over `--dlss`/`--res` at every start, so a launcher must not `--set` those keys.
+
+### Status of the upstream merge (honest)
+
+The merge of `nvidia/main` **77df871** (265 commits; it already carries the neutral `0x80` texture
+stand-in and the black-tile fixes of #1179/#1264/#05a269d) plus #1497 is in this branch, but **on this
+rig that build ends in a title-side access violation in game** (a null write in the patched image,
+reproduced 6/6 including a run of the *pure* upstream build in a detached worktree, so it is an
+upstream regression, not a merge artefact). The build that is played here is the previous, proven
+one; the merge stays in the branch as experimental work until the culprit commit is found. See
+`HANDOFF.md` §51 and §52 for the evidence.
+
 > **Reporting a problem?** Please attach **both** logs from the run that went
 > wrong. Without them we can only guess. Paste `%LOCALAPPDATA%` into the address
 > bar of File Explorer to get there.

@@ -84,3 +84,18 @@ Thumbs.db
 # What the F1 menu saved
 /victory-settings.txt
 /victory-settings.*.txt
+
+# ---------------------------------------------------------------------------
+# Local run artifacts: logs, crash dumps, screenshots, save snapshots and
+# backups are measurement data, never part of the build. Keep them outside the
+# repository; these patterns are the third line of defence after
+# docs/asset-policy.md and `cargo xtask policy`.
+# ---------------------------------------------------------------------------
+*.log
+*.dmp
+*.bak
+*.sha256
+/audit/
+/saves/
+/saves-*/
+/scripts/3060ti/logs/

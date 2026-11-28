@@ -831,6 +831,12 @@ pub(crate) struct Barrier {
     last: u64,
 }
 
+/// The barrier flags a host D3D12 barrier can take: the split-barrier bits.
+/// The console's pipeline-flush control bit (0x1_0000) has no host form and a
+/// host barrier that carries it fails the call, so it is dropped here.
+#[cfg(windows)]
+const HOST_BARRIER_FLAGS: u32 = 0x3;
+
 /// The barrier on host resources, or `None` if it names a resource the host
 /// GPU does not have (buffers so far).
 #[cfg(windows)]
@@ -857,6 +863,8 @@ fn host_barrier(list: &crate::host::HostList, b: &Barrier) -> Option<Barrier> {
             })
         }
         1 => Some(Barrier {
+            kind: 1,
+            flags: b.flags & HOST_BARRIER_FLAGS,
             first: if b.first.is_null() {
                 b.first
             } else {
@@ -867,9 +875,11 @@ fn host_barrier(list: &crate::host::HostList, b: &Barrier) -> Option<Barrier> {
             } else {
                 host(b.second as This)? as u64
             },
-            ..*b
+            last: b.last,
         }),
         2 => Some(Barrier {
+            kind: 2,
+            flags: b.flags & HOST_BARRIER_FLAGS,
             first: if b.first.is_null() {
                 b.first
             } else {
@@ -881,7 +891,8 @@ fn host_barrier(list: &crate::host::HostList, b: &Barrier) -> Option<Barrier> {
                     None => host(b.first)?,
                 }
             },
-            ..*b
+            second: b.second,
+            last: b.last,
         }),
         _ => None,
     }
@@ -2520,6 +2531,17 @@ mod tests {
         assert_eq!(stale(std::iter::empty(), 1000, 100), 0);
         // A clock that reads earlier than a push does not make it stale.
         assert_eq!(stale([2000u64].into_iter(), 1000, 100), 0);
+    }
+
+    /// The console's pipeline-flush control bit has no host form (a host
+    /// barrier carrying it fails), while the split-barrier bits do.
+    #[cfg(windows)]
+    #[test]
+    fn host_barriers_keep_only_the_split_flags() {
+        assert_eq!(HOST_BARRIER_FLAGS, 0x3);
+        assert_eq!(0x0_0001 & HOST_BARRIER_FLAGS, 0x1);
+        assert_eq!(0x0_0002 & HOST_BARRIER_FLAGS, 0x2);
+        assert_eq!(0x1_0000 & HOST_BARRIER_FLAGS, 0);
     }
 
     #[test]

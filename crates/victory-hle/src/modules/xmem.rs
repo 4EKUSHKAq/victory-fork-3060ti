@@ -2724,6 +2724,11 @@ pub struct WorkingSet {
     pub tools_gpu_optimal_used: usize,
     pub kernel_pool_used: u32,
     pub kernel_pool_limit: u32,
+    /// The room the newer platform structure has after `kernel_pool_limit`:
+    /// the whole answer is 0x78 bytes. The layer does not split its use by
+    /// bandwidth class, so these stay zeros - written, not left as whatever
+    /// the caller's buffer held (a title reads them).
+    pub tail: [u64; 5],
 }
 
 /// The title's budget and our process's commit as what it uses. No tools
@@ -2951,9 +2956,18 @@ mod tests {
 
     #[test]
     fn statistics_have_the_console_layout() {
-        assert_eq!(size_of::<WorkingSet>(), 0x50);
+        // The platform's answer is 0x78 bytes: the leading fields every
+        // layout we know has, then the newer tail (which we report as zeros).
+        assert_eq!(size_of::<WorkingSet>(), 0x78);
         assert_eq!(size_of::<BasicInformation>(), 0x40);
+        assert_eq!(std::mem::offset_of!(WorkingSet, title_limit), 0x00);
         assert_eq!(std::mem::offset_of!(WorkingSet, gpu_optimal_limit), 0x28);
+        assert_eq!(std::mem::offset_of!(WorkingSet, kernel_pool_limit), 0x4c);
+        assert_eq!(std::mem::offset_of!(WorkingSet, tail), 0x50);
+        // The tail is written, not left as whatever the caller's buffer held.
+        let mut stats = WorkingSet { tail: [u64::MAX; 5], ..Default::default() };
+        assert_eq!(XMemGetWorkingSetStatistics(0x2000_0001, &mut stats), 1);
+        assert_eq!(stats.tail, [0; 5]);
     }
 
     #[test]

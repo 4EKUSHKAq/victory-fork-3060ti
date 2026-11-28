@@ -41,12 +41,17 @@ pub mod frame;
 #[cfg(all(windows, feature = "diagnostics"))]
 mod book;
 #[cfg(windows)]
+mod gpudetile;
+#[cfg(windows)]
 mod heap_marks;
 #[cfg(windows)]
 mod host;
 /// The F1 settings menu is shown (`host/menu.rs`): the title gets no keyboard meanwhile
 /// (read by the input module).
 pub static SETTINGS_MENU_OPEN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// Counts the times F1's KEY BINDINGS wrote the mouse and keyboard bindings file: the input
+/// module reads the file again when it changes.
+pub static MNK_BINDINGS_CHANGED: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 #[cfg(windows)]
 mod indirect;
 #[cfg(windows)]
@@ -80,6 +85,8 @@ mod safecopy;
 #[cfg(windows)]
 mod sampler;
 #[cfg(windows)]
+mod sampled;
+#[cfg(windows)]
 pub mod shader_cache;
 #[cfg(windows)]
 mod memory;
@@ -109,8 +116,9 @@ mod texback;
 
 #[cfg(windows)]
 pub use host::on_failure;
-/// Drops spare D3D12 upload scratch buffers to reclaim Windows committed memory.
-/// Returns the bytes freed; call before retrying a failed [`VirtualAlloc(MEM_COMMIT)`].
+pub use host::log_defrag_counters;
+/// Frees the spare scratch upload chunks and answers the bytes freed: the XMem
+/// commit retry drops them when the host commit limit is reached (PR #1118).
 #[cfg(windows)]
 pub use host::trim_spare_chunks;
 /// Reserves the address space for memory shaders read by address; call it
@@ -129,6 +137,32 @@ pub fn switched(switch: &str) -> Option<bool> {
 #[cfg(all(windows, feature = "diagnostics"))]
 pub fn frame_phase() -> u32 {
     copystat::phase()
+}
+
+/// For a run of the title, not for the tools: the process on the cores with the larger
+/// last-level cache, where a processor has them on one half (`VICTORY_CACHE_CORES`).
+#[cfg(windows)]
+pub fn place_process() {
+    cores::place_process();
+}
+
+/// For a thread of another crate below the frame's in priority (DirectStorage's): on the
+/// half the process was not placed on ([`place_process`]); nothing where it was not.
+#[cfg(windows)]
+pub fn keep_off_the_frames_cores(what: &str) {
+    cores::keep_off_the_frames_cores(what);
+}
+
+/// The logical processors [`keep_off_the_frames_cores`] leaves a thread on.
+pub fn off_the_frames_cores() -> usize {
+    #[cfg(windows)]
+    {
+        cores::off_the_frames_cores()
+    }
+    #[cfg(not(windows))]
+    {
+        std::thread::available_parallelism().map_or(4, |n| n.get())
+    }
 }
 
 /// Frames the title has begun (its frame waits that ended), for logs.

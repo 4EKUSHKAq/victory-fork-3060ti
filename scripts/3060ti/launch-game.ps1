@@ -148,7 +148,11 @@ if ($Dlss -ne 'off' -and $StreamlineDir -ne '') { $env:VICTORY_STREAMLINE_DIR = 
 # title-affinity spread is opt-in until measured: -More @{VICTORY_TITLE_AFFINITY='spread6'}.
 $profile = @(
     'VICTORY_TEXTURE_CATCHUP=1', 'VICTORY_TEXTURE_STAGE_MS=64', 'VICTORY_EARLY_TEXTURES_MS=32',
-    'VICTORY_DUE_INDEX=1'
+    'VICTORY_DUE_INDEX=1',
+    # Round 30, from the 29.11 corpus (#2783/#2334): 40-us spin on the write-watch lock before
+    # sleeping (RTX 3070 8 GB: +0.6 fps, three times fewer frames over 100 ms); the release
+    # build's 5-second address-space walk is diagnostics-only now and named off for clarity.
+    'VICTORY_FAULT_SPIN=40', 'VICTORY_PROCESS_MEMORY=0'
 )
 # ROUND 26: F1-visible switches (FPS line, water light, thin, early depth, leave-out, port
 # constants, BVH builder) are NOT --set any more, although the R23 profile wants THIN=0,

@@ -2527,6 +2527,44 @@ static GUARDS: Mutex<Guards> = Mutex::new(Guards {
     opened: std::collections::HashMap::with_hasher(std::hash::BuildHasherDefault::new()),
 });
 
+/// `VICTORY_FAULT_SPIN=<us>`: how long a thread that finds the guards' lock taken spins
+/// before it sleeps. On an RTX 3070 8 GB about 350 write faults a frame cost 17-22 ms,
+/// some 58 us each in the kernel, and a 40-us spin gave +0.6 fps and three times fewer
+/// frames over 100 ms (13hourstilliland, [Nvidia] Memory, 29.11.2026). Off (`0`) unless
+/// asked for; capped at 200 us so a stuck holder cannot burn a core.
+fn fault_spin_us() -> std::time::Duration {
+    static SPIN: std::sync::OnceLock<std::time::Duration> = std::sync::OnceLock::new();
+    *SPIN.get_or_init(|| spin_from(std::env::var("VICTORY_FAULT_SPIN").ok().as_deref()))
+}
+
+fn spin_from(value: Option<&str>) -> std::time::Duration {
+    value
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .map(|us| std::time::Duration::from_micros(us.min(200)))
+        .unwrap_or_default()
+}
+
+/// [`guards`]'s lock, spinning for [`fault_spin_us`] before it sleeps.
+fn spin_for_guards() -> Option<std::sync::MutexGuard<'static, Guards>> {
+    let spin = fault_spin_us();
+    if spin.is_zero() {
+        return None;
+    }
+    let start = std::time::Instant::now();
+    loop {
+        match GUARDS.try_lock() {
+            Ok(g) => return Some(g),
+            Err(std::sync::TryLockError::Poisoned(e)) => return Some(e.into_inner()),
+            Err(std::sync::TryLockError::WouldBlock) => {
+                if start.elapsed() >= spin {
+                    return None;
+                }
+                std::hint::spin_loop();
+            }
+        }
+    }
+}
+
 /// The guards' lock, with what faults opened without it settled first
 /// ([`settle`]).
 fn guards() -> std::sync::MutexGuard<'static, Guards> {
@@ -2534,7 +2572,10 @@ fn guards() -> std::sync::MutexGuard<'static, Guards> {
         Ok(g) => g,
         // (Held by this, whoever panicked with it: not to be asked for again.)
         Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
-        Err(std::sync::TryLockError::WouldBlock) => waited(3, || GUARDS.lock().unwrap_or_else(|e| e.into_inner())),
+        Err(std::sync::TryLockError::WouldBlock) => match spin_for_guards() {
+            Some(g) => g,
+            None => waited(3, || GUARDS.lock().unwrap_or_else(|e| e.into_inner())),
+        },
     };
     settle(&mut g);
     g
@@ -4245,6 +4286,19 @@ mod tests {
         MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc, VirtualFree,
     };
     const MEM_WRITE_WATCH: u32 = 0x20_0000;
+
+    /// A fault spin is off unless asked for, capped so a stuck holder cannot burn a core
+    /// (`VICTORY_FAULT_SPIN=<us>`).
+    #[test]
+    fn a_fault_spin_is_off_by_default_and_capped() {
+        assert!(spin_from(None).is_zero());
+        assert!(spin_from(Some("0")).is_zero());
+        assert_eq!(spin_from(Some("40")), std::time::Duration::from_micros(40));
+        assert_eq!(spin_from(Some(" 40 ")), std::time::Duration::from_micros(40));
+        assert_eq!(spin_from(Some("100000")), std::time::Duration::from_micros(200));
+        assert!(spin_from(Some("not a number")).is_zero());
+        assert!(spin_from(Some("-5")).is_zero());
+    }
 
     #[test]
     fn written_pages_are_reported_to_every_asker() {

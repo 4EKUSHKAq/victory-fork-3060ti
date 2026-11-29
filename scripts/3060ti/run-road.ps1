@@ -175,7 +175,7 @@ try {
         VICTORY_JOIN_COPIES = '1'; VICTORY_CARD_STEPS = '2'; VICTORY_CARD_BUFFERS_MIN_KB = '64'
         VICTORY_INDIRECT_WINDOW = '1'; VICTORY_INDIRECT_BATCH = '2'; VICTORY_UPLOAD_AHEAD = '1'
         VICTORY_SHOW_AFTER = '1'; VICTORY_MAP_THREADS = '1'; VICTORY_TEXSPK_PASS_MS = '8'
-        VICTORY_PASSES_HOT = '1'; VICTORY_HELPER_PRIORITY = '1'; VICTORY_WC_NO_BACK = '1'
+        VICTORY_PASSES_HOT = '1'; VICTORY_HELPER_PRIORITY = 'on'; VICTORY_WC_NO_BACK = '1'
         VICTORY_WC_NO_BACK_MIN_KB = '1024'; VICTORY_SOFT_VIEWS = 'copies'; VICTORY_TEXTURE_POOL = '1'
         VICTORY_RIPE_BLOCKS = '0'; VICTORY_TEXTURE_NO_WAIT = '1'; VICTORY_TEXTURE_CATCHUP = '1'
         VICTORY_TEXTURE_STAGE_MS = '24'; VICTORY_LEVELS_ON_DEMAND = '0'; VICTORY_PRELUDE_UPLOADS = '1'
@@ -195,6 +195,14 @@ try {
     $settings.VICTORY_THIN = '0'; $settings.VICTORY_TEXTURE_STAGE_MS = '64'
     $settings.VICTORY_EARLY_TEXTURES_MS = '32'; $settings.VICTORY_DUE_INDEX = '1'
     $settings.VICTORY_WATER_LIGHT = '0'
+    # Round 30, from #2783/#2334 ([Nvidia] corpus of 29.11): the pipeline workers stay off a
+    # 6C/12T title's processors, the pools a frame shares are sized to the physical cores, and
+    # the write-watch faults spin 40 us on the guards' lock instead of sleeping (RTX 3070 8 GB:
+    # +0.6 fps, frames over 100 ms 15/12 -> 6/2). The release build no longer walks the address
+    # space every 5 s (procmem diagnostics-only, #2783); the harness names it off for clarity.
+    $settings.VICTORY_PIPELINE_WORKERS = '4'
+    $settings.VICTORY_THIN_THREADS = '4'; $settings.VICTORY_UNDER_THREADS = '3'; $settings.VICTORY_LAND_THREADS = '2'
+    $settings.VICTORY_FAULT_SPIN = '40'; $settings.VICTORY_PROCESS_MEMORY = '0'
     if ($Res -eq '1080to1440') { $settings.VICTORY_RENDER_1080P = '1' } else { $settings.VICTORY_NATIVE_1440P = '1' }
     if ($Dlss -ne 'off') {
         $settings.VICTORY_DLSS = '1'

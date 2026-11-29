@@ -138,16 +138,14 @@ $env:VICTORY_DATA_DIR = "$homeDir\data"
 if ($Dlss -ne 'off' -and $StreamlineDir -ne '') { $env:VICTORY_STREAMLINE_DIR = $StreamlineDir } else { Remove-Item Env:\VICTORY_STREAMLINE_DIR -ErrorAction SilentlyContinue }
 
 # The layer switches that have NO F1 row are still --set (play.rs applies --set after the
-# settings file): the Round 22 texture bundle (catch-up and 64 ms passes) that the merged base
-# still understands, and PR #1497's VICTORY_DUE_INDEX=1.
-# Round 27: the base is the merged upstream nvidia/main 77df871 (265 commits) - its own
-# texture fixes (#1179's neutral stand-in and slot eviction, #1264's small-texture
-# neighbours, #05a269d's render-target reserve by peak) and the merged submit-thread perf
-# commits are compiled in. Upstream dropped PR #196's skip-largest-level switches
-# (VICTORY_TEXTURE_SKIP_LEVELS/SKIP_MIN) and VICTORY_WATCH_STATS has no consumer, so neither
-# is passed any more. VICTORY_DUE_INDEX=1 (PR #1497) indexes the texture queue by due frame:
-# opt-in upstream; on an RTX 3060 it cut queue-lock waits 18 % and hitching frames 41 %,
-# +5-7 % FPS. -More can override any of them.
+# settings file): the Round 22 texture bundle (catch-up and 64 ms passes), and PR #1497's
+# VICTORY_DUE_INDEX=1.
+# Round 29: the base is upstream's release v2026.11.29.01 (829188e, 1420 commits over d4b5d51:
+# the 8 GiB texture memory work of 739f8339 and 3666c16c, the pool block gate, #1624/#1625/
+# #1626/#1627, the #1609 log thread and Blocks::all guard path, VICTORY_HOT_AB, the title
+# watchdog and the F1 menu work). Its play.rs SETTINGS are the base profile; this launcher
+# overrides only the Round 22-23 switches below, never an F1-visible key. The Round 29 6C/12T
+# title-affinity spread is opt-in until measured: -More @{VICTORY_TITLE_AFFINITY='spread6'}.
 $profile = @(
     'VICTORY_TEXTURE_CATCHUP=1', 'VICTORY_TEXTURE_STAGE_MS=64', 'VICTORY_EARLY_TEXTURES_MS=32',
     'VICTORY_DUE_INDEX=1'

@@ -14,10 +14,15 @@ record of what was measured there:
 | GPU | NVIDIA GeForce RTX 3060 Ti, **8 GB VRAM** |
 | Driver | 621.40 |
 | OS | Windows 11 |
-| Profile | Xbox Series X, render **1920×1080**, output 2560×1440, **DLSS quality**, frame generation **off** |
+| Profile | Xbox Series X, output 2560×1440; the 3D scene runs **1706×960** through the title's FidelityFX path at the **DLSS quality** scale (the `VICTORY_RENDER_1080P` row is left out: `VICTORY_DLSS_MODE` sets the scene's size), frame generation **off** |
 
 Everything below is about that rig only: an 8 GB card and a 6-core CPU behave differently from the
 16–24 GB cards most reports in the upstream channels use.
+
+The base is upstream's release **`v2026.11.29.01` (`829188e`)**, merged in Round 29: 1420 commits over
+`d4b5d51`, including the 8 GiB texture-memory work (`739f8339`, `3666c16c`), the texture-pool block gate,
+#1624/#1625/#1626/#1627, the #1609 log thread and `Blocks::all` guard fast path, `VICTORY_HOT_AB`, the
+title watchdog, and the new F1 menu.
 
 ### What is tuned for an 8 GB card
 
@@ -28,6 +33,13 @@ Everything below is about that rig only: an 8 GB card and a 6-core CPU behave di
   render-target reserve 3 072 MiB, `room_percent` 90 %. The older "8 GB tuning" of the previous port
   (room 94 %, reserve `budget/4`) was measured at **2.2–2.5× worse frame time** on this base
   (HANDOFF §44.2) and was reverted; do not raise the room line.
+- **6-core CPU title affinity (Round 29, opt-in)**: upstream's hook maps the title's console processor
+  numbers onto the host's fastest cores, which is a no-op on an all-alike 6-core CPU: its masks
+  `0x00ff`/`0x1f00`/`0x3fff`/`0x2000` then put 8 workers on 4 physical cores and are refused with
+  `Err(87)` for bits 8–13. `VICTORY_TITLE_AFFINITY=spread6` (this fork, `c044bf05`, off by default)
+  spreads the console's 14 processors over the 6 cores: `0x00ff→0x055f`, `0x1f00→0x0aa2`,
+  `0x2000→0x0008`, `0x3fff→0x0fff`; a run logs `affinity: the title's thread mask, in mode Spread`.
+  Enable it with `-More @{VICTORY_TITLE_AFFINITY='spread6'}` until an in-game A/B proves it.
 - **Ports kept in this fork** on top of upstream: #1014 (GPU-read-only UAV sub-ranges are subtracted
   from the write tracking), #1038 (write-watch of large `XMem` blocks), #1118 (`XMem` commit retried
   after spare buffers are trimmed), the host-barrier flag mask (M12), and #1497.
@@ -50,6 +62,8 @@ Everything below is about that rig only: an 8 GB card and a 6-core CPU behave di
 | `VICTORY_DUE_INDEX=1` (PR #1497) on an RTX 3060 | queue-lock waits −18 %, fps +5.4–7.4 %, hitching frames −41 % |
 | `#1038` (write-watch of large `XMem` blocks) on this 8 GB profile | ≈6–10 % less frame time and no ≥150 ms stops |
 | `#1014` (GPU-read-only UAV ranges) | planning `card_steps` 10.4 → 4.4 ms, fills/frame 3 906 → 2 586 |
+| **Round 29**: upstream release `829188e` vs R26 `5F6BC108`, standing scene, same `v54` snapshot and keys, same hour | **18.09 vs 17.75 µs/draw p50** (2 %, inside the scene scatter) - the 2.4x per-draw regression of the first merge is gone; 0 crashes in 5 runs. Honest minuses: VRAM 7 914 vs 7 126 MB (at the 8 GB ceiling, "no room" in every line) and copy-back 25.1 vs 14.1 ms/frame |
+| **Round 29**: 6-core title affinity `VICTORY_TITLE_AFFINITY=spread6` (opt-in) | the title's `Err(87)` masks become `0x1f00 - 0x0aa2`, `0x3fff - 0x0fff`, `0x2000 - 0x0008`, `0x00ff - 0x055f`; eight workers spread over all six physical cores (was four), the five recorders and the time-critical thread get their own processors |
 
 The city at 10 000–13 000 `draws` is still the worst case: 7–13 fps, and this is the honest state of
 the fork — the port is not at 30 fps on an 8 GB card.

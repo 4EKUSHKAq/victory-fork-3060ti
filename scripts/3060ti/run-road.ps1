@@ -166,50 +166,35 @@ try {
     $env:VICTORY_CACHE_DIR = "$env:LOCALAPPDATA\victory\cache"
     $env:VICTORY_DATA_DIR = "$env:LOCALAPPDATA\victory\data"
 
+    # The base's play.rs SETTINGS of v2026.11.29.01 (829188e), verbatim: `victory run` does not
+    # apply play.rs's own profile, so the measuring harness names every pair itself; our
+    # Round 22-23 profile is applied over them below (catch-up 64/32 ms, DUE_INDEX, water off...).
     $settings = [ordered]@{
-        # submission and copy machinery (play.rs SETTINGS of origin/main df2daaf)
-        VICTORY_THIN = '0'; VICTORY_JOIN_PARTS = '8'; VICTORY_RELAY = '2'; VICTORY_RELAY_COPY = '1'; VICTORY_WIDE_BACK = '1'
-        VICTORY_CARD_REHASH_RUNS = '1'; VICTORY_JOIN_COPIES = '1'; VICTORY_CARD_STEPS = '2'; VICTORY_CARD_AWAKE = '1'
-        VICTORY_CARD_BUFFERS_MIN_KB = '64'; VICTORY_INDIRECT_WINDOW = '1'; VICTORY_INDIRECT_BATCH = '2'
-        VICTORY_UPLOAD_AHEAD = '1'; VICTORY_SHOW_AFTER = '1'; VICTORY_MAP_THREADS = '1'
-        # a frame's texture passes within 8 ms together, helpers woken at each submission's start
-        VICTORY_TEXSPK_PASS_MS = '8'; VICTORY_PASSES_HOT = '1'
-        # the layer's threads a frame waits for, above normal priority
-        VICTORY_HELPER_PRIORITY = '1'
-        # shader writes into big write-combined copies stay on the card
-        VICTORY_WC_NO_BACK = '1'; VICTORY_WC_NO_BACK_MIN_KB = '1024'
-        # the title's page-mapping copies kept without Windows views
-        VICTORY_SOFT_VIEWS = 'copies'
-        # textures: the Round 22 bundle (PR #168's catch-up and 64 ms passes) over the merged
-        # Round 27 base, whose own 8 GB texture fixes (#1179 stand-in/eviction, #1264 small
-        # neighbours, #05a269d target reserve by peak) are compiled in; PR #196's level skip is
-        # gone upstream. -Plain takes the base's Round 21 set back, -NoCatchUp only catch-up off.
-        VICTORY_TEXTURE_POOL = '1'; VICTORY_RIPE_BLOCKS = '0'; VICTORY_TEXTURE_NO_WAIT = '1'; VICTORY_TEXTURE_CATCHUP = '1'
-        VICTORY_TEXTURE_STAGE_MS = '64'; VICTORY_EARLY_TEXTURES_MS = '32'; VICTORY_LEVELS_ON_DEMAND = '0'
-        # PR #1497: the texture queue indexed by due frame (opt-in upstream; -NoDueIndex off).
-        VICTORY_DUE_INDEX = '1'
-        VICTORY_PRELUDE_UPLOADS = '1'; VICTORY_SHOW_NEW_LATER = '1'; VICTORY_POOL_SMALL = '0'; VICTORY_TABLED_REREAD = '1'
-        VICTORY_QUEUE_HOST_TEXTURES = '0'
-        # texture pieces go to the first block with room, as play.rs of 63b902f asks
-        VICTORY_POOL_FULLEST = '0'
-        # descriptor heaps' records
-        VICTORY_HEAP_SYNC_FIRST = '1'; VICTORY_SYNC_IN_PLACE = '1'; VICTORY_SPANS_QUICK = '1'; VICTORY_SYNC_FINE = '1'
-        VICTORY_HEAP_SYNC_AT_SUBMIT = '1'
-        # light without the title's ray tracing
-        VICTORY_AMBIENT = '0.8'; VICTORY_AMBIENT_AIR = '1.5'; VICTORY_AMBIENT_SPECULAR = '1'
-        VICTORY_EARLY_DEPTH = '1'
-        # Round 23 profile: the 64-lane tiled water light left out (about 15 ms a frame on
-        # a 32-lane host; -WaterLightOn puts it back) and the decal defrag/heat haze left out.
-        VICTORY_WATER_LIGHT = '0'
-        VICTORY_LEAVE_OUT = '02384a60fda6f2d0,731a39171b568298'
-        VICTORY_PIPELINE_BOOK = '1'
-        VICTORY_FRAME_INTERVAL_US = '1000'
-        # memory stack (skornuta), on by default in play.rs of 63b902f (-NoMemStack off)
-        VICTORY_SLOT_EVICT = '1'; VICTORY_ALLOCATOR_TRIM = '1'; VICTORY_BUDGET_PACK = '1'
-        # telemetry: the fork's own per-second frame line, and the light FPS line in the corner
-        VICTORY_LOG = 'info'
-        VICTORY_FPS_LINE = '1'
+        VICTORY_THIN = '1'; VICTORY_JOIN_PARTS = '8'; VICTORY_RELAY = '2'
+        VICTORY_RELAY_COPY = '1'; VICTORY_WIDE_BACK = '1'; VICTORY_CARD_REHASH_RUNS = '1'
+        VICTORY_JOIN_COPIES = '1'; VICTORY_CARD_STEPS = '2'; VICTORY_CARD_BUFFERS_MIN_KB = '64'
+        VICTORY_INDIRECT_WINDOW = '1'; VICTORY_INDIRECT_BATCH = '2'; VICTORY_UPLOAD_AHEAD = '1'
+        VICTORY_SHOW_AFTER = '1'; VICTORY_MAP_THREADS = '1'; VICTORY_TEXSPK_PASS_MS = '8'
+        VICTORY_PASSES_HOT = '1'; VICTORY_HELPER_PRIORITY = '1'; VICTORY_WC_NO_BACK = '1'
+        VICTORY_WC_NO_BACK_MIN_KB = '1024'; VICTORY_SOFT_VIEWS = 'copies'; VICTORY_TEXTURE_POOL = '1'
+        VICTORY_RIPE_BLOCKS = '0'; VICTORY_TEXTURE_NO_WAIT = '1'; VICTORY_TEXTURE_CATCHUP = '1'
+        VICTORY_TEXTURE_STAGE_MS = '24'; VICTORY_LEVELS_ON_DEMAND = '0'; VICTORY_PRELUDE_UPLOADS = '1'
+        VICTORY_SHOW_NEW_LATER = '1'; VICTORY_POOL_SMALL = '0'; VICTORY_POOL_FULLEST = '0'
+        VICTORY_TABLED_REREAD = '1'; VICTORY_QUEUE_HOST_TEXTURES = '0'; VICTORY_HEAP_SYNC_FIRST = '1'
+        VICTORY_SYNC_IN_PLACE = '1'; VICTORY_SPANS_QUICK = '1'; VICTORY_SYNC_FINE = '1'
+        VICTORY_HEAP_SYNC_AT_SUBMIT = '1'; VICTORY_AMBIENT = '0.8'; VICTORY_AMBIENT_AIR = '1'
+        VICTORY_BVH_MISS = '1'; VICTORY_NAN_SCRUB = '1'; VICTORY_EARLY_DEPTH = '1'
+        VICTORY_LEAVE_OUT = '02384a60fda6f2d0,731a39171b568298'; VICTORY_PIPELINE_BOOK = '1'; VICTORY_SLOT_EVICT = '1'
+        VICTORY_SAMPLED_MARKS = '1'; VICTORY_SAMPLED_EVICT = '0'; VICTORY_ALLOCATOR_TRIM = '1'
+        VICTORY_BUDGET_PACK = '1'
     }
+    # Round 22-23 profile over the base: the catch-up passes 64/32 ms, the texture queue indexed by
+    # due frame, THIN=0 for the 6-core CPU, the 64-lane tiled water light out. -Plain/-NoCatchUp/
+    # -NoDueIndex/-Thin/-WaterLightOn undo them; -More @{VICTORY_TITLE_AFFINITY='spread6'} turns the
+    # Round 29 6C/12T title-affinity spread on (off by default; logs "affinity: ... in mode Spread").
+    $settings.VICTORY_THIN = '0'; $settings.VICTORY_TEXTURE_STAGE_MS = '64'
+    $settings.VICTORY_EARLY_TEXTURES_MS = '32'; $settings.VICTORY_DUE_INDEX = '1'
+    $settings.VICTORY_WATER_LIGHT = '0'
     if ($Res -eq '1080to1440') { $settings.VICTORY_RENDER_1080P = '1' } else { $settings.VICTORY_NATIVE_1440P = '1' }
     if ($Dlss -ne 'off') {
         $settings.VICTORY_DLSS = '1'

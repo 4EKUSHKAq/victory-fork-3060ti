@@ -19,6 +19,26 @@ fn image_folder_with(images: &Path, suffix: &str) -> Result<std::path::PathBuf> 
     Ok(dir)
 }
 
+/// A short tag of the layer build whose bytes are given: prepared title images
+/// may be reused only by the build that made them (the folder is keyed by it).
+fn layer_tag_of(bytes: &[u8]) -> String {
+    blake3::hash(bytes).to_hex()[..12].to_string()
+}
+
+/// [`layer_tag_of`] of this executable. The loader patches the title's code
+/// before mapping it, so an image from another build of the layer is not a
+/// copy of the same thing: reusing one stopped the title at its own breakpoint
+/// (0x80000003) a few seconds after start, before its first frame (wildheathen,
+/// [Nvidia] Bugs & Crashes, 29.11.2026; VIctory-NVIDIA v2026.11.29.01 with a
+/// 27.11 `cache/images`). An executable that cannot be read gets no shared
+/// cache rather than a wrong one.
+fn layer_build_tag() -> String {
+    std::env::current_exe()
+        .and_then(std::fs::read)
+        .map(|bytes| layer_tag_of(&bytes))
+        .unwrap_or_else(|_| "unknown".to_owned())
+}
+
 #[cfg(any(windows, test))]
 const SKIP_CPU_CHECK_ENV: &str = "VICTORY_SKIP_CPU_CHECK";
 
@@ -538,6 +558,11 @@ pub fn run(
     } else {
         cfg.cache_subdir("images")?
     };
+    // Prepared images belong to the layer build that made them (see
+    // `layer_build_tag`): an update must not read images an older build left.
+    // The patched copies inside carry the title build in their names; this
+    // key adds the build of the layer itself.
+    let images = images.join(format!("build-{}", layer_build_tag()));
     // Room for a full-size scene on Series X (`heap_budget`): the title's
     // render-target heap and its scene pool made bigger, each in a folder of
     // its own beside the others.
@@ -1251,6 +1276,17 @@ mod absent_tests {
 #[cfg(all(test, windows))]
 mod tests {
     use std::sync::{Arc, Mutex};
+
+    /// One folder of prepared images per layer build: the same bytes get the
+    /// same tag, another build another one (the 0x80000003 stale-image stop).
+    #[test]
+    fn a_prepared_image_folder_belongs_to_one_layer_build() {
+        let tag = super::layer_tag_of;
+        assert_eq!(tag(b"layer build one"), tag(b"layer build one"));
+        assert_ne!(tag(b"layer build one"), tag(b"layer build two"));
+        assert_eq!(tag(b"layer build one").len(), 12);
+        assert!(tag(b"anything").chars().all(|c| c.is_ascii_hexdigit()));
+    }
 
     /// An executable the 1440p patch does not know is told what starts without it, the 4K
     /// picture or the Series S profile, and not "DLSS off", which does not help (#1300).

@@ -144,15 +144,17 @@ if ($Dlss -ne 'off' -and $StreamlineDir -ne '') { $env:VICTORY_STREAMLINE_DIR = 
 # the 8 GiB texture memory work of 739f8339 and 3666c16c, the pool block gate, #1624/#1625/
 # #1626/#1627, the #1609 log thread and Blocks::all guard path, VICTORY_HOT_AB, the title
 # watchdog and the F1 menu work). Its play.rs SETTINGS are the base profile; this launcher
-# overrides only the Round 22-23 switches below, never an F1-visible key. The Round 29 6C/12T
-# title-affinity spread is opt-in until measured: -More @{VICTORY_TITLE_AFFINITY='spread6'}.
+# overrides only the Round 22-23 switches below, never an F1-visible key. Round 31: the 6C/12T
+# title-affinity spread is the layer's default where it fits (a 6C/12T host, one kind of core),
+# so the console masks 0x1f00/0x3fff/0x2000 stop failing with Err(87); it is named here for the
+# run log, and -More @{VICTORY_TITLE_AFFINITY='fast'} opts back out.
 $profile = @(
     'VICTORY_TEXTURE_CATCHUP=1', 'VICTORY_TEXTURE_STAGE_MS=64', 'VICTORY_EARLY_TEXTURES_MS=32',
     'VICTORY_DUE_INDEX=1',
     # Round 30, from the 29.11 corpus (#2783/#2334): 40-us spin on the write-watch lock before
     # sleeping (RTX 3070 8 GB: +0.6 fps, three times fewer frames over 100 ms); the release
     # build's 5-second address-space walk is diagnostics-only now and named off for clarity.
-    'VICTORY_FAULT_SPIN=40', 'VICTORY_PROCESS_MEMORY=0'
+    'VICTORY_FAULT_SPIN=40', 'VICTORY_PROCESS_MEMORY=0', 'VICTORY_TITLE_AFFINITY=spread6'
 )
 # ROUND 26: F1-visible switches (FPS line, water light, thin, early depth, leave-out, port
 # constants, BVH builder) are NOT --set any more, although the R23 profile wants THIN=0,

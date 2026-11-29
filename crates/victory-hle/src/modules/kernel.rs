@@ -927,10 +927,12 @@ pub extern "system" fn SetThreadPriority(thread: *mut c_void, priority: i32) -> 
 }
 
 /// How the title's thread affinities are applied (`VICTORY_TITLE_AFFINITY`):
-/// `fast` (the default) maps the title's processor numbers onto the host's
-/// fastest processors first, `free` leaves the title's threads to the host's
+/// `fast` maps the title's processor numbers onto the host's fastest
+/// processors first, `free` leaves the title's threads to the host's
 /// scheduler, `keep` applies them as asked, `spread6` spreads them over the
-/// physical cores (see [`TitleAffinity::Spread`]).
+/// physical cores (see [`TitleAffinity::Spread`]). Where `spread6` fits the
+/// host - one kind of core, at most twelve logical processors - it is the
+/// default; `VICTORY_TITLE_AFFINITY=fast` opts back into the old order.
 ///
 /// The title pins its threads by processor number, as on the console's eight
 /// cores that are all alike: its busiest workers (at "highest") to 0-7, one
@@ -967,7 +969,8 @@ fn title_affinity() -> TitleAffinity {
             Some("free") => TitleAffinity::Free,
             Some("keep") => TitleAffinity::Keep,
             Some("spread6") | Some("spread") => TitleAffinity::Spread,
-            _ => TitleAffinity::Fast,
+            Some(_) => TitleAffinity::Fast,
+            None => default_affinity(),
         }
     })
 }
@@ -1084,23 +1087,49 @@ fn order_spread(sets: &[(u8, u8, u8)]) -> Vec<u8> {
     order
 }
 
-/// [`order_spread`] for this host, or `None` where it does not apply: a host
-/// with one kind of core (no efficiency classes to order by) and at most
-/// twelve logical processors (the 6C/12T case). A larger or hybrid host
-/// keeps [`fast_first`]'s order.
+/// Whether [`order_spread`] applies to this host: one kind of core (no
+/// efficiency classes to order by) and at most twelve logical processors (the
+/// 6C/12T case). A larger or hybrid host keeps [`fast_first`]'s order.
+fn spread_applies(sets: &[(u8, u8, u8)]) -> bool {
+    let Some(&(_, _, class)) = sets.first() else {
+        return false;
+    };
+    sets.len() <= 12 && sets.iter().all(|s| s.2 == class)
+}
+
+/// [`order_spread`] for this host, or `None` where it does not apply.
 #[cfg(windows)]
 fn spread_first() -> Option<&'static [u8]> {
     static ORDER: std::sync::OnceLock<Option<Vec<u8>>> = std::sync::OnceLock::new();
     ORDER
         .get_or_init(|| {
             let sets = cpu_sets_group0()?;
-            let class = sets.first()?.2;
-            if sets.is_empty() || sets.len() > 12 || sets.iter().any(|s| s.2 != class) {
+            if !spread_applies(sets) {
                 return None;
             }
             Some(order_spread(sets))
         })
         .as_deref()
+}
+
+/// The mode a run gets when `VICTORY_TITLE_AFFINITY` is not set: the spread
+/// where it applies to this host (one kind of core, at most twelve logical
+/// processors - the 6C/12T case where `fast` is the host's own order and the
+/// console's masks 0x1f00/0x3fff/0x2000 fail with `Err(87)`), `fast`
+/// elsewhere. `VICTORY_TITLE_AFFINITY=fast` opts back in.
+#[cfg(windows)]
+fn default_affinity() -> TitleAffinity {
+    if spread_first().is_some() {
+        TitleAffinity::Spread
+    } else {
+        TitleAffinity::Fast
+    }
+}
+
+/// [`default_affinity`] off Windows: no processor sets to spread over.
+#[cfg(not(windows))]
+fn default_affinity() -> TitleAffinity {
+    TitleAffinity::Fast
 }
 
 /// The order the title's processor numbers are read in for `mode`: the fast
@@ -1613,6 +1642,25 @@ mod tests {
             assert_ne!(remap_mask(0x00ff, &order) & (1 << (core * 2)), 0, "core {core}");
         }
         assert_eq!(remap_mask(0x00ff, &order).count_ones(), 8);
+    }
+
+    /// `spread6` is the default exactly on the hosts it fits: one kind of core
+    /// and at most twelve logical processors - the 6C/12T case where `fast` is
+    /// the host's own order and the console masks fail. A hybrid or larger
+    /// host keeps `fast`.
+    #[test]
+    fn the_spread_is_the_default_only_where_it_fits() {
+        let alike: Vec<(u8, u8, u8)> = (0..6u8)
+            .flat_map(|core| [(core * 2, core, 0u8), (core * 2 + 1, core, 0u8)])
+            .collect();
+        assert!(spread_applies(&alike), "the i5-10600's 6C/12T host");
+        let sixteen: Vec<(u8, u8, u8)> = (0..16u8).map(|lp| (lp, lp / 2, 0)).collect();
+        assert!(!spread_applies(&sixteen), "more than twelve logical processors");
+        let hybrid: Vec<(u8, u8, u8)> = (0..12u8)
+            .map(|lp| (lp, lp / 2, u8::from(lp < 8)))
+            .collect();
+        assert!(!spread_applies(&hybrid), "two kinds of core");
+        assert!(!spread_applies(&[]), "no processor sets");
     }
 
     /// A title image the host loader never saw is found by an address in it.

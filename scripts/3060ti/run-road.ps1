@@ -190,8 +190,9 @@ try {
     }
     # Round 22-23 profile over the base: the catch-up passes 64/32 ms, the texture queue indexed by
     # due frame, THIN=0 for the 6-core CPU, the 64-lane tiled water light out. -Plain/-NoCatchUp/
-    # -NoDueIndex/-Thin/-WaterLightOn undo them; -More @{VICTORY_TITLE_AFFINITY='spread6'} turns the
-    # Round 29 6C/12T title-affinity spread on (off by default; logs "affinity: ... in mode Spread").
+    # -NoDueIndex/-Thin/-WaterLightOn undo them. Round 31: VICTORY_TITLE_AFFINITY=spread6 is the
+    # layer's default on 6C/12T hosts now (the console masks 0x1f00/0x3fff/0x2000 no longer fail
+    # with Err(87)); it is named here too so the run log records the mode.
     $settings.VICTORY_THIN = '0'; $settings.VICTORY_TEXTURE_STAGE_MS = '64'
     $settings.VICTORY_EARLY_TEXTURES_MS = '32'; $settings.VICTORY_DUE_INDEX = '1'
     $settings.VICTORY_WATER_LIGHT = '0'
@@ -203,6 +204,7 @@ try {
     $settings.VICTORY_PIPELINE_WORKERS = '4'
     $settings.VICTORY_THIN_THREADS = '4'; $settings.VICTORY_UNDER_THREADS = '3'; $settings.VICTORY_LAND_THREADS = '2'
     $settings.VICTORY_FAULT_SPIN = '40'; $settings.VICTORY_PROCESS_MEMORY = '0'
+    $settings.VICTORY_TITLE_AFFINITY = 'spread6'
     if ($Res -eq '1080to1440') { $settings.VICTORY_RENDER_1080P = '1' } else { $settings.VICTORY_NATIVE_1440P = '1' }
     if ($Dlss -ne 'off') {
         $settings.VICTORY_DLSS = '1'

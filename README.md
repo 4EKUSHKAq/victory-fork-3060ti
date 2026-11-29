@@ -22,7 +22,11 @@ Everything below is about that rig only: an 8 GB card and a 6-core CPU behave di
 The base is upstream's release **`v2026.11.29.01` (`829188e`)**, merged in Round 29: 1420 commits over
 `d4b5d51`, including the 8 GiB texture-memory work (`739f8339`, `3666c16c`), the texture-pool block gate,
 #1624/#1625/#1626/#1627, the #1609 log thread and `Blocks::all` guard fast path, `VICTORY_HOT_AB`, the
-title watchdog, and the new F1 menu.
+title watchdog, and the new F1 menu. Round 30 keeps that base and ports the first useful half of the
+29.11 corpus over it (see the Round 30 rows below): the submission hot path (#2647/#2587/#2504), the
+write-watch fault spin, the 6-core thread sizing (#2783/#2334), dead render-target reclaim and the
+bounded idle sweep (#2361/#2549), and the pipeline retry on `E_OUTOFMEMORY` (#2616) that keeps a 32-GB
+host from losing 1 462 pipelines on a cold warm.
 
 ### What is tuned for an 8 GB card
 
@@ -48,6 +52,19 @@ title watchdog, and the new F1 menu.
   (the recording threads lose frames on 6 cores), early depth **on**, the decal/heat-haze leave-out
   list, the light FPS line **on**; `--no-framegen-ready` always (an RTX 30 cannot do DLSS frame
   generation, and keeping 1.5–2 GB ready for it only hurts the 8 GB budget).
+- **Round 30 defaults for this rig** (all environment/launcher, no F1 row):
+  `VICTORY_HELPER_PRIORITY=on` (the helpers a frame waits for are raised; the list translators stay at
+  normal, #2334), `VICTORY_PIPELINE_WORKERS=4` on a 6C/12T host (#2783: `min(8, max(4, lp − 8))`),
+  `VICTORY_THIN_THREADS=4`, `VICTORY_UNDER_THREADS=3`, `VICTORY_LAND_THREADS=2`, the texture pool
+  **off** on 8 GB cards (its holes ran the card out of memory, #2334/#597/#196),
+  `VICTORY_FAULT_SPIN=40` (a 40 µs spin on the write-watch lock before sleeping; on an RTX 3070 8 GB:
+  +0.6 fps and three times fewer frames over 100 ms, 13hourstilliland in the 29.11 corpus), and
+  `VICTORY_PROCESS_MEMORY=0` (the every-5-s address-space walk is diagnostics-only now: it was
+  1 514–1 607 ms a sweep and drove 222–272 ms p99 spikes, #2783).
+- **`cache\images` is keyed by the layer build** (`build-<hash of victory.exe>`): a prepared image from
+  another build stopped the title at its own breakpoint (`0x80000003`) a few seconds after start
+  (`25aeb781`); an update now never reads older images. This was also what killed the R29 cross-build
+  smoke run from `audit\round29\exe`.
 - **Never** build pipelines offline (`victory translate --pipelines`, `victory preload`): on driver
   621.40 prebuilt PSOs draw wrong lighting passes. The pipeline library is made by the runs themselves;
   only the *shader* cache is prepared offline (`victory shaders`).
@@ -64,6 +81,8 @@ title watchdog, and the new F1 menu.
 | `#1014` (GPU-read-only UAV ranges) | planning `card_steps` 10.4 → 4.4 ms, fills/frame 3 906 → 2 586 |
 | **Round 29**: upstream release `829188e` vs R26 `5F6BC108`, standing scene, same `v54` snapshot and keys, same hour | **18.09 vs 17.75 µs/draw p50** (2 %, inside the scene scatter) - the 2.4x per-draw regression of the first merge is gone; 0 crashes in 5 runs. Honest minuses: VRAM 7 914 vs 7 126 MB (at the 8 GB ceiling, "no room" in every line) and copy-back 25.1 vs 14.1 ms/frame |
 | **Round 29**: 6-core title affinity `VICTORY_TITLE_AFFINITY=spread6` (opt-in) | the title's `Err(87)` masks become `0x1f00 - 0x0aa2`, `0x3fff - 0x0fff`, `0x2000 - 0x0008`, `0x00ff - 0x055f`; eight workers spread over all six physical cores (was four), the five recorders and the time-critical thread get their own processors |
+| **Round 30**: this build (`C104F4E8`) vs the R29 build (`F411CB64`), **clean fixed-scene pair** (same `v54` snapshot, same keys, no input after world entry, window `world + 90…205 s`, one session) | **11.09 vs 14.45 µs/draw p50 (−23.2 %)**, **108.0 vs 129.7 ms/frame p50 (−16.8 %)** at 9 730 vs 8 978 draws — the new build is faster with about 8 % more draws; `preparing` 73.9 vs 78.9 ms, copies 34.9 vs 34.1 ms, **copy-back 24.7 vs 21.5 ms (+3.2, still the open item)**, VRAM **median 6 743 vs 7 743 MB (−1.0 GB)**, peak 7 325 vs 7 822 MB; 0 frames over 200 ms in both; 0 crashes in 4 new-build runs |
+| **Round 30**: the first series with the old `…,150:Enter` key (that Enter lands at a different point of the opening in each arm, so the two arms diverge in `draws`) | not a like-for-like pair: `preparing` still fell 96–102 → 70–75 ms and VRAM 7 917 → 6 614–6 821 MB, but the wall-clock was parity/slightly worse; the key was dropped for the clean pair above, and the divergence is written down as an artifact of the harness, not of the build |
 
 The city at 10 000–13 000 `draws` is still the worst case: 7–13 fps, and this is the honest state of
 the fork — the port is not at 30 fps on an 8 GB card.

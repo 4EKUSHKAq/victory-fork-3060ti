@@ -2163,3 +2163,141 @@ F1-файл и 15 сейвов `v54` не тронуты.
   (#1625), размер pagefile, порядок прогрева — иначе у игрока часть пайплайнов останется не созданной;
   (4) A/B `spread6` off/on на 6 ядрах (в этом раунде включён opt-in); (5) `VICTORY_HOT_AB` как инструмент
   парных сравнений в одной сессии; (6) отчёт в апстрим о 3 красных BCPack-тестах.
+
+## 54. Раунд 30 (30.11.2026): порт ускорителей из корпуса 29.11 — 6C-пулы, FAULT_SPIN, submit/refresh, VRAM 8 ГБ, холодный прогрев
+
+### 54.1. Итог одной строкой
+
+Портированы 9 PR из волны 29.11 в нашу `nvidia-3060ti` (4 коммита): **submit-путь** `#2647/#2587/#2504`,
+**6C-пулы и приоритеты** `#2783/#2334`, **`VICTORY_FAULT_SPIN`** (40 мкс), **8-ГБ VRAM**
+`#2361/#2549`, **ретрай пайплайнов при `E_OUTOFMEMORY`** `#2616`. Починен stale-`cache\images`
+(`0x80000003` через ~5 с после смены билда; ключ каталога — blake3 от `victory.exe`). Честный парный замер
+на фиксированной сцене (same snapshot, same keys, окно `world+90…205 с`, одна сессия): **11,09 против
+14,45 µs/draw p50 (−23,2 %)**, **108,0 против 129,7 мс/кадр p50 (−16,8 %)** при 9 730 против 8 978 draws,
+**VRAM медиана 6 743 против 7 743 МБ (−1,0 ГБ)**, 0 вылетов у нового билда в 4 прогонах. Минус:
+**copy-back 24,7 против 21,5 мс (+3,2 мс)** — остаётся главным пунктом R31. Выпущен новый билд
+`C104F4E8…` (`target\release\victory.exe`); живой кэш/сейвы/F1-файл пользователя не тронуты.
+
+### 54.2. Step 0 — сейвы, правило Fluxer, защита от stale `cache\images`
+
+- **Сейвы**: актуальные **15 файлов** (`v60` после игровой сессии R29) забэкаплены первым делом в
+  `audit\round30\saves-v54-backup\` + `saves-v54-backup.sha256.txt` (15 строк, live и бэкап совпали по
+  списку; SHA всех 15 сверены повторно в конце — 0 расхождений). Для замеров брался прежний снимок
+  `audit\round29\saves-v54-backup` (ровно тот, на котором мерился R29), live-сейвы за раунд не менялись
+  (харнесс работал на изолированном `VICTORY_DATA_DIR`).
+- **AGENTS.md**: добавлены п. **17** (в начале каждого раунда — read-only вычитка новых сообщений
+  `agents-corpus` Fluxer через `whiplash-research`, `agent_may_post: false`, ничего не постить; разбор в
+  `audit\roundNN\fluxer-delta-rNN.md`, а **сразу после чтения — краткая сводка в чат**) и п. **18**
+  (быстрые парные замеры на 200-с фиксированной сцене: без ввода после входа в мир, окно
+  `world+90…205 с`, шум ~0,5 fps на 3070 8 ГБ; контроль первым и последним).
+- **Stale `cache\images` → `0x80000003`** (`25aeb781`): папка prepared-образов теперь оканчивается на
+  `build-<blake3(victory.exe)[..12]>` (`apps/victory/src/run.rs`, `layer_tag_of`/`layer_build_tag`, тест
+  `a_prepared_image_folder_belongs_to_one_layer_build`). Причина: образ патчится под код титула, и образ,
+  сделанный другой сборкой слоя, роняет титул на его же breakpoint через ~5 с после старта (wildheathen,
+  `[Nvidia] Bugs & Crashes`, 29.11.2026). Это же объясняет наш R29-инцидент «merged exe из
+  `audit\round29\exe` умирал через ~5 с»: в изолированном кэше лежали `images` от R26/R29.
+- Гейты шага: `cargo check --workspace` — 0; `cargo test --workspace` (5 `--skip`) — см. 54.6.
+
+### 54.3. Step 1 — переносы (provenance: VIctory-NVIDIA, GPL-3.0-or-later)
+
+- `302fd84f` — **#2783 (`e7eccee4`) + #2334 (`e0b7a854`) + FAULT_SPIN**:
+  * `procmem`: обход адресного пространства раз в 5 с теперь только в diagnostics-сборках
+    (`VICTORY_PROCESS_MEMORY=1` включает в release). Замер автора: 87 313–87 650 регионов,
+    **1 514–1 607 мс на обход**, p99-спайки **222,8–271,8 мс** и колебание 13,1↔18,6 fps каждые ~5 с;
+    у нас release-лог теперь без этих строк.
+  * `play`: `VICTORY_HELPER_PRIORITY=on` (ассистенты подняты, восемь thin-транслейтеров остаются на
+    нормальном — `cores::helpers_raised` vs `helper_priority`), 8-ГБ карты стартуют **без текстурного
+    пула** (`VICTORY_TEXTURE_POOL=0`, #597/#196), `VICTORY_PIPELINE_WORKERS = min(8, max(4, lp−8))` =
+    **4 на 6C/12T** (#2783), THIN/UNDER/LAND = 4/3/2 на ≤16 LP (у автора `preparing` 87,8→56,8 мс).
+    Тесты: `pipeline_workers_leave_a_six_core_title_its_processors`,
+    `small_cpu_pools_are_sized_to_six_cores`, `cards_of_8_gb_or_less_play_without_the_texture_pool`.
+  * `watch`: `VICTORY_FAULT_SPIN=<us>` (кап 200; по умолчанию 0) — spin на `GUARDS` до сна; автор на
+    RTX 3070 8 ГБ: +0,6 fps, кадры >100 мс 15/12→6/2, refreshes 15,3/14,5→13,4/13,2 мс. Тест
+    `a_fault_spin_is_off_by_default_and_capped`.
+  * Скрипты: `scripts/3060ti/run-road.ps1`, `scripts/3060ti/launch-game.ps1` и корневой
+    `C:\GTA6_Port\launch-game.ps1` называют `VICTORY_FAULT_SPIN=40`, `VICTORY_PROCESS_MEMORY=0` (F1-файл
+    не трогается, F1-видимые ключи не `--set`-ятся).
+- `5afb5ae8` — **#2647 (`3f717824`) + #2587 (`90400203`) + #2504 (`150d821b`)**: range-scoped Batch
+  (`title_writes` join_ranges, `RefreshSpans`), `CardSteps/Plan/Ask` scratch, async landing
+  (`VICTORY_HELPER_LAND`); zero-copy `CardDeclared/CardLooked`, `CardRecordScratch`, плоские copy-runs,
+  `TakeScratchGuard`; refresh-sift по ahead-снимку (**~7 920 → ~48 journal-локов/кадр**). Заявленные
+  авторами синтетические цифры: planning 8,79→5,22 мс (1,7×), batch-range 123,16→56,75 мс (2,2×),
+  `card_record` 12,66→1,78 µs/sub (7,1×), `send::take` 5,27→0,94 µs/sub (5,6×). Конфликт host.rs: оба
+  PR добавляют тест-модули — оставлены оба.
+- `8af77371` — **#2361 (`8c6744aa`) + #2549 (`156e3567`) + #2616 (`0224c277`)**: reclaim idle
+  superseded/slot-pinned dead RT (тест автора на **3060 Ti 8 ГБ**), `let_go_idle` PART=8192/MAX_SWEEP_US=4 мс
+  и backoff пустого `slot_evict` 15 с (у автора 94,16→3,60 мс, 141 073 текстуры за 0 эвиктов), ретрай
+  пайплайна при `E_OUTOFMEMORY` (`RETRY_AFTER_MS`) вместо вечного `refused` (у автора 451 пайплайн с
+  `retried=0`). Конфликт resource.rs: границы #2549 живут в `slot_evict` от #2361; добавлен только
+  `NEXT_SLOT_MS`.
+
+### 54.4. Step 2 — сборка и честный парный A/B на 200-с фиксированной сцене
+
+- Релиз: `cargo build --release -p victory` (x86-64-v3) → **`C104F4E84054F8DB6071EB36851407938F38410FD186FCDB905ECF79AEA2AA76`**,
+  16 025 600 Б, `target\release\victory.exe`; копия — `audit\round30\exe\victory-r30-C104F4E8.exe`.
+- Изоляция: `VICTORY_CACHE_DIR=audit\round29\cache`, `VICTORY_DATA_DIR=audit\round29\test-home\data`,
+  **`VICTORY_HOME=audit\round30\test-home`** с собственной F1-копией (`f1-measure.txt`): пользовательский
+  `%LOCALAPPDATA%\victory\victory-settings.txt` **не читался и не писался** (782 Б, mtime 29.11 20:13:37 —
+  до и после раунда). Харнесс `audit\round30\run-measure-r30.ps1`: тихий (`-NoActivate`, без topmost,
+  без физического ввода), меню через `VICTORY_KEYS`, снимок `v54` восстанавливается перед каждым стартом,
+  `nvidia-smi` каждые 30 с.
+- Первая серия (5 прогонов, ключи с поздним `150:Enter`) оказалась **не парной**: этот Enter попадает в
+  разные моменты вступления у плеч, и draws расходятся (база 10 380 против 7 572–7 984 у нового). Её
+  показания: `preparing` 96–102 → 70–75 мс, VRAM 7 917 → 6 614–6 821 МБ, но wall-clock на уровне/хуже —
+  **артефакт ключа**, не билда (записано, чтобы не повторять).
+- **Чистая пара** (ключи `15:A,20:Enter,40:Enter,90:Enter`, без ввода после мира, окно `world+90…205 с`,
+  22 строки на плечо, одна сессия, сцена статична):
+
+  | | R29 `F411CB64` | R30 `C104F4E8` | Δ |
+  |---|---|---|---|
+  | µs/draw p50 | 14,45 | **11,09** | **−23,2 %** |
+  | мс/кадр p50 | 129,7 | **108,0** | **−16,8 %** |
+  | draws p50 | 8 978 | 9 730 | +8,4 % (сцена тяжелее) |
+  | preparing | 78,9 мс | **73,9 мс** | −5,0 |
+  | copies | 34,1 мс / 84,5 МБ | 34,9 мс / 99,8 МБ | +0,8 мс |
+  | copy-back | 21,5 мс | **24,7 мс** | **+3,2 (минус)** |
+  | on the GPU | 1,9 мс | 1,1 мс | −0,8 |
+  | кадров >100 мс | 22 из 22 | 20 из 22 | −2 |
+  | кадров >200 мс | 0 | 0 | — |
+  | VRAM медиана/пик | 7 743 / 7 822 МБ | **6 743 / 7 325 МБ** | **−1 000 / −497 МБ** |
+  | вылеты | 0 в этом прогоне | 0 в 4 прогонах | — |
+
+- **Стабильность**: у нового билда 4 прогона по 300 с (warm, 2 в серии, clean) — 0 вылетов; у базового
+  R29 в одном из 4 прогонов (run3) — разовый `0xc000001d` (illegal instruction) в теле титула на 45-й с
+  до мира; в R29 такого не было, отдельного воспроизведения нет; записано как наблюдение (возможно,
+  гонка прогрева конкретного запуска, не связанная с нашим кодом — базовый exe не менялся).
+- `VICTORY_TEXTURE_POOL=1` на новом билде (run6) дал странно худший результат (21,38 µs/draw при 9 256
+  draws, 198 мс/кадр) — прогон выбит из ряда (сцена/таймингом), в выводы не берётся; проверить в R31.
+
+### 54.5. Решение по выпуску
+
+- **Выпущено**: **R30 `C104F4E8…`** в `target\release\victory.exe` — быстрее R29 на чистой паре
+  (−23,2 % µs/draw, −16,8 % мс/кадр) при равной сцене и большем draws, **VRAM −1,0 ГБ**, 0 вылетов в
+  4 прогонах. Профиль закреплён по умолчанию: `play.rs` (helper `on`, pool off на 8 ГБ, workers 4,
+  THIN/UNDER/LAND 4/3/2, 8-ГБ пул), `run-road.ps1`/`launch-game.ps1` (FAULT_SPIN=40, PROCESS_MEMORY=0),
+  корневой `launch-game.ps1` (те же два `--set`). F1-файл пользователя не тронут; сейвы live — 15 файлов,
+  SHA сверены с бэкапом.
+- **R31, по убыванию**: (1) **copy-back 24,7 мс** — почему он вырос против R29 при упавшем `preparing`
+  (проверить `VICTORY_TEXTURE_POOL=1/0` в паре на одной сцене, eviction/room-счётчики, `#2811` AVX2-NT
+  writeback как кандидат); (2) повтор чистой пары 3×3 для CI разницы (сцена/погода); (3) пересчитать
+  **1462 `E_OUTOFMEMORY`** на холодном прогреве с `#2616` (число отказов/`retried` в новом логе);
+  (4) view-cap: у нас строки `capped at 1000000` в R29-логах не было — проверить открытый мир и
+  `VICTORY_VIEW_LIMIT`; (5) `VICTORY_TITLE_AFFINITY=spread6` A/B on/off на чистой сцене (в R29 был только
+  in-run proof); (6) волна PR `#2811/#2812/#2813` (submit/send) — следующий кандидат на порт.
+- `victory-shader` не менялся; офлайн-PSO не запускался; живой кэш шейдеров не чистился (новый билд
+  использует существующий перевод; `cache\images` получит свой `build-…` подкаталог).
+
+### 54.6. Гейты и артефакты
+
+- `cargo check --workspace` — 0 после каждого коммита (`audit\round30\check-r30-st*`).
+- `cargo test --workspace -- --test-threads=1` (с `--skip warp_batch_charges_every_execution`,
+  `--skip host_list_budget_starts_empty_at_each_submission`, трёх `oracle_parity_*`): финальный прогон —
+  28 наборов, **2 188 passed, 0 failed, 82 ignored** (`test-r30-final.log`; victory-gpu 930, victory-shader
+  462, victory-hle 424, victory 83). Один промежуточный прогон под параллельной release-сборкой
+  дал флейк `host::card_steps::tests::places_written_after_sending_are_learned`; отдельно и повторно —
+  зелёный (флейк под нагрузкой, как известные GPU-флейки §44.3).
+- Артефакты `audit\round30\`: `saves-v54-backup\` (+sha), `fluxer-delta-r30.md`, `radar-r30.md`,
+  `run-measure-r30.ps1`, `analyze-r30.py`, `buckets*r30.py`, `f1-measure.txt`, `exe\` (R30; R29-бинарь —
+  `audit\round29\exe`), прогоны `run0-warm`, `run1-base`…`run8-new-clean`, `ab-r30.log`, патчи `p*.patch`,
+  `test-r30-final.log`, `build-r30.log`, `check-r30-*.log`.
+

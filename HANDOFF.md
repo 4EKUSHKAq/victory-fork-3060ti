@@ -2301,3 +2301,167 @@ F1-файл и 15 сейвов `v54` не тронуты.
   `audit\round29\exe`), прогоны `run0-warm`, `run1-base`…`run8-new-clean`, `ab-r30.log`, патчи `p*.patch`,
   `test-r30-final.log`, `build-r30.log`, `check-r30-*.log`.
 
+## 55. Раунд 31 (30.11.2026): merge хотфиксов `.02`–`.04`, `spread6` по умолчанию, AVX2-NT copy-back, чистая пара 200 с
+
+### 55.1. Step 0 — бэкапы, разведка (Fluxer, доска, радар), `git fetch nvidia`
+
+- **Бинарь R30 сохранён как откат**: `target\release\victory.exe` (`C104F4E8…`, 16 025 600 Б) →
+  `audit\round31\exe\victory-r30-C104F4E8.exe`, SHA-256 совпал побайтово.
+- **Сейвы пользователя**: live `v61` — **15 файлов** (5 слотов × `0/1/manifest`) →
+  `audit\round31\saves-backup\` + `saves-backup.sha256.txt` (15 строк, live = backup, 0 расхождений).
+  Для замеров, как и в R30, берётся снимок `audit\round29\saves-v54-backup`.
+- **Fluxer `agents-corpus`** (строго read-only, `agent_may_post: false`, ничего не постили; Edge
+  пользователя **не закрывался**): снимок `18:31:44Z → 21:15:37Z`, **+2 сообщения** (553→555),
+  **+0 вложений** (248), +0 постов (18). Оба новых — WORKING ON от **Schism|7900XTX** (AMD RT:
+  один Done, один новый Started), плюс не прочитан 1 ответ в `[AMD] Ray Tracing & Lighting`
+  (страница не отрисовалась в headless; чекпойнт треда намеренно не двигали). По NVIDIA-линии
+  новых сообщений нет. Разбор — `audit\round31\fluxer-delta-r31.md`, сводка выдана в чат сразу
+  после чтения. Профиль копировался **без** залоченного живым Edge `Network\Cookies` — сессия
+  Fluxer живёт в IndexedDB/localStorage, поэтому копии хватило (23 МБ), браузер не трогали.
+- **Канбан ZSlayerHQ** (headless/CDP, read-only): `audit\round31\zslayer-board-r31.md` + `.html`,
+  снимок 29.11 20:50 UK: 112 open / 24 merged / 27 parked. Релевантное нам: **T92** («измерять как
+  маленький ПК: шесть ядер, малый бюджет»), **T53** (бюджет 12 ГБ), **W47** (семь тумблеров
+  лаунчера — split and ship only what holds), **M8/S23** (submitter 31/39 мс — preparing),
+  **W43** (`draw::State::bind` 151 мс inclusive, обоснование #2813), W57/W55/W56/W58 (память).
+- **`git fetch nvidia`**: `nvidia/main` = **`f72cec7714aa6d6e274b761fb6fa40bfcf44243b`** (тег
+  `v2026.11.29.04`), новых коммитов сверх R30 нет; merge-base `829188e9`; 12 кодовых коммитов
+  `.02`–`.04`. Конфликтные файлы предсказуемы: `apps/victory/src/run.rs`,
+  `crates/victory-gpu/src/descriptor/host.rs`, `host.rs`, `list.rs`, `resource.rs`, `README.md`.
+  PR-кандидаты: **#2811** (`host/send.rs` +140/−4, AVX2 NT streaming stores),
+  **#2812** (`card_steps`/`descriptor` +515/−88), **#2813** (`draw`/`host`/`list` +517/−162),
+  **#2814** (`watch.rs` open-wait spin, пересекается с нашим FAULT_SPIN). Разбор —
+  `audit\round31\radar-r31.md`.
+- Гейты шага не запускались: код ещё не менялся.
+
+### 55.2. Step 1a — merge `nvidia/main` `f72cec77` (.02–.04)
+
+- **`3dea177b`** — `git merge --no-ff nvidia/main`; git разрешил все шесть ожидавшихся файлов
+  автоматически (конфликтов не было), проверено по маркерам обеих сторон:
+  наши R30-ускорители на месте (`layer_build_tag` в `run.rs`, `pipeline_workers`/`small_cpu_pools`
+  в `play.rs`, `fault_spin_us` в `watch.rs`, `NEXT_SLOT_MS`/`let_go_idle` в `resource.rs`,
+  `retry_on`/`retry_made` в `pipeline/refused.rs`, `procmem::enabled`), апстримные `.02`–`.04`
+  тоже (`descriptor/host.rs` `393_216` dynamic slots, `xmem.rs` spare 8 GiB, `fold.rs`,
+  новый `host/membench.rs`, `descriptor/slots.rs`).
+- **Первый прогон гейта поймал красное у апстрима**: `shader_cache::tests::
+  every_switch_of_the_translator_is_in_the_key` — `.02` убрал `VICTORY_SCALAR_SPLITS` из
+  транслятора и вынес `VICTORY_ORACLE_*` из `victory-shader/src`, а тест-списки остались.
+  Починено коммитом **`50df4207`** (5 имён убраны; это же чинит открытый NVIDIA PR #3210,
+  provenance GPL-3.0-or-later). Сам ключ кэша не менялся.
+- `cargo check --workspace` — 0 (`check-r31-merge.log`); полный прогон после фикса — 0 failed
+  (см. 55.6).
+
+### 55.3. Step 1b — `spread6` по умолчанию на 6C/12T (`53835edb`)
+
+- Причина: в живой сессии пользователя (30.11 01:35) affinity шёл в режиме `Fast`, и консольные
+  маски `0x3fff`/`0x1f00`/`0x2000` снова падали `Err(87)` (8 воркеров на 4 физических ядрах).
+- **Сделано**: `title_affinity()` при отсутствии `VICTORY_TITLE_AFFINITY` выбирает `Spread`
+  там, где он применим (`spread_applies`: один EfficiencyClass и ≤12 LP — ровно i5-10600 6C/12T),
+  иначе `Fast`; `VICTORY_TITLE_AFFINITY=fast` — явный откат. Гейт вынесен в `spread_applies()`,
+  тест `the_spread_is_the_default_only_where_it_fits` (6C/12T / >12 LP / гибрид / пусто).
+- Скрипты называют переключатель явно (для лога прогона): `scripts/3060ti/run-road.ps1`,
+  `scripts/3060ti/launch-game.ps1`, корневой `C:\GTA6_Port\launch-game.ps1`; парс-чек всех трёх — 0.
+
+### 55.4. Step 1c — PR #2811 (AVX2 NT writeback) портирован (`363217eb`)
+
+- **`363217eb`** — `gpu(send)`: для writeback-памяти отправки (`VICTORY_SEND_WB=1`) и не на карте
+  копии ≥4 КиБ идут 32-байтовыми AVX2 non-temporal stores, один `_mm_sfence` на волну;
+  `copy_upload` откатывается на обычную копию для мелких/на-карте/без AVX2. Тест
+  `stream_copy_handles_unaligned_dst_src_and_tails` (невыровненные src/dst, хвосты, `stream=false`).
+  Provenance: `trustno1-coder/VIctory-NVIDIA` PR #2811 (commit `4f50ece5`, GPL-3.0-or-later) ←
+  `readmet3xt-lab/foxhound` commit `6c67166d` / PR #36 (Dilim0n, GPL-3.0-or-later).
+- **Адаптация под наш R30-путь**: `#2504` вынес планирование прогонов в `plan_dirty_ranges`,
+  поэтому выравнивание стало её параметром (`run_align` = 32 при стриминге, иначе 16), а
+  `copy_upload` применён и в параллельной волне задач, и в последовательном цикле `moves`.
+- **#2812 / #2813 — не портированы в R31, осознанно**: #2812 (`card_steps`/`descriptor`,
+  +515/−88) не применяется к нашему `card_steps.rs` — файл переписан `#2647/#2587` в R30
+  (патч падает на `plan_with`); #2813 (`draw`/`host`/`list`, +517/−162) механически ложится с
+  оффсетами, но правит ровно те функции, которые в R30 переписаны `#2504/#2587` (send/take,
+  list hotpath, descriptor batch), и требует отдельного ревью и A/B, иначе рискует съесть
+  −23 % R30. Перенесено в план R32 с полным разбором.
+
+### 55.5. Step 2a — сборка, кэш шейдеров, чистые пары 200 с
+
+- **Релиз**: `cargo build --release -p victory` (x86-64-v3) → **`7B77D020A0D352C8DFB0DB0610FADCACB59B3575810E0BA2EAAF6C782A3A4AF7`**,
+  16 057 344 Б; копия — `audit\round31\exe\victory-r31-7B77D020.exe`. Откат R30 — `audit\round31\exe\victory-r30-C104F4E8.exe`.
+- **Кэш шейдеров** (единственная разрешённая офлайн-подготовка): `victory.exe shaders
+  C:\GTA6_Files\shaders.rpf --jobs 12` при `VICTORY_HOST_WAVE=32`, `VICTORY_VIEW_LIMIT=999999`,
+  изолированный `VICTORY_CACHE_DIR=audit\round29\cache` → **25 693 в кэше, 196 не переводятся**
+  (195 «контейнер без программы», 1 «lane mask как данные»), 233 с. `--pipelines/--preload` не
+  запускались; офлайн-PSO запрещён (AGENTS п.12).
+- Изоляция и харнесс: `VICTORY_CACHE_DIR=audit\round29\cache`,
+  `VICTORY_DATA_DIR=audit\round29\test-home\data`, `VICTORY_HOME=audit\round31\test-home`
+  (своя F1-копия `f1-measure.txt`), снимок `audit\round29\saves-v54-backup` восстанавливается
+  перед каждым стартом; `run-measure-r31.ps1` — тихий (`-NoActivate`, без topmost, ввод только
+  `VICTORY_KEYS`), `nvidia-smi` каждые 30 с. Живые F1/сейвы не читались и не писались
+  (F1 797 Б, mtime 30.11 01:38:28, SHA `4745E7B0…` до и после).
+- **Первая серия (22:26–22:50 UTC) — не парная, в выводы не идёт**: объединённый `.02`
+  сменил формат библиотеки PSO, поэтому R30-плечо (run1) первые ~1 000 пайплайнов ещё
+  собирало в окне (`being made 1 371→938`), а сцена в серии уплывала (draws 8 437→9 612,
+  `copy-back` 34→23 мс). Её цифры для протокола: run0-warm 23,19 µs/draw; run1-base (холодный)
+  21,75; run2-new 15,99; run3 SEND_WB=1 17,35; run4-new2 13,72; run5 Series S 34,26.
+- **Честная тёплая пара** (run6 base → run7 new, подряд в одной сессии 22:52–23:00 UTC, оба
+  прогреты, окно `world+90…205 с`, keys `15:A,20:Enter,40:Enter,90:Enter`):
+
+  | | R30 `C104F4E8` | R31 `7B77D020` | Δ |
+  |---|---|---|---|
+  | µs/draw p50 | 12,71 | **10,63** | **−16,4 %** |
+  | мс/кадр p50 | 101,7 | **86,8** | **−14,7 %** |
+  | fps p50 | 9,9 | **11,6** | +1,7 |
+  | draws p50 | 8 000 | 8 166 | +2 % (сцена чуть тяжелее) |
+  | preparing | 65,5 мс | 65,5 мс | 0 |
+  | copies | 29,8 мс / 77,1 МБ | 30,9 мс / 83,3 МБ | +1,1 мс / +6,2 МБ |
+  | copy-back | 20,6 мс | 21,2 мс | +0,6 |
+  | on the GPU | 1,6 мс | 2,5 мс | +0,9 |
+  | кадров >100 мс | 15 из 22 | **0 из 22** | −15 |
+  | кадров >200 мс | 0 | 0 | — |
+  | VRAM медиана/пик | 6 465 / 6 706 МБ | 6 725 / 6 800 МБ | +260 / +94 МБ |
+  | корзины | 7 000: 12,71; 8 000: 12,61 | 7 000: 11,09; 8 000: 10,63 | −12,7 %; −15,7 % |
+
+  Абсолютные числа ниже R30-серии (там new = 11,09 µs/draw при 9 730 draws): эта сессия идёт
+  в другой сцене/состоянии GPU (copy-back 20,6–21,2 против 24,6, VRAM ~6,5–6,8 ГБ), поэтому
+  сравнивать можно только плечи внутри пары — они сняты подряд, при равных корзинах draws.
+- **`VICTORY_SEND_WB=1` (включение AVX2-NT стриминга #2811)**: run3 против run2 (та же сборка,
+  та же сессия, соседние): корзина 8 000 – 17,21 против 15,71 µs/draw (+9,5 %), 7 000 –
+  18,23 против 16,68 (+9,3 %). Write-back отправка остаётся медленнее write-combined даже с NT,
+  поэтому `VICTORY_SEND_WB` по-прежнему **не включаем**; #2811 скомпилирован и лежит на полке
+  (включается только сторонним профилем), перепроверить в R32 на равной сцене.
+- **Series S контроль (run5)**: `--series-s`, DLSS quality, та же 200-с сцена: **8,9 fps p50,
+  111,8 мс/кадр, 3 263 draws** (34,26 µs/draw — при 3× меньшем числе draws на draw больше),
+  preparing 60,6 мс, copies 30,1 мс/67,8 МБ, copy-back 13,0 мс, VRAM медиана 6 489 / пик 7 362 МБ,
+  12 из 21 кадра >100 мс, 0 >200 мс, 0 вылетов. Series S на 8 ГБ стабилен, но по эффекту
+  на кадр дороже — как и ожидалось.
+
+### 55.6. Решение по выпуску
+
+- **Выпущено**: **R31 `7B77D020…`** в `target\release\victory.exe` — на честной тёплой паре
+  **−16,4 % µs/draw, −14,7 % мс/кадр, 0 кадров >100 мс против 15/22**, `preparing`/`copy-back`
+  на уровне R30, VRAM +0,26 ГБ (всё ещё 6,7–6,8 ГБ из 8), 8 прогонов — **0 вылетов**, 0 device-lost,
+  `crashes.log` не тронут (29.11 03:03). Роллбэк R30 `C104F4E8` — в `audit\round31\exe\`.
+- **Закреплено**: `spread6` по умолчанию (kernel.rs) и явно в трёх лаунчерах; merge `.02`–`.04`
+  (8-GiB XMem spare, 393 216 dynamic slots, GPU-memory restore, wave folding off, F1 save rows,
+  membench); #2811 в коде, но `VICTORY_SEND_WB` off. F1-файл пользователя не тронут, живые сейвы
+  сверены с бэкапом (15/15), живой кэш дополнен переводом `.03`-транслятора и библиотекой PSO
+  (add/overwrite, старые файлы не удалялись).
+- **Открытые пункты R32**: (1) `#2812`/`#2813` — полный перенос с ревью и A/B; (2) `SEND_WB=1`
+  и AVX2-NT ещё раз на равной сцене (идея: NT только для >64 КиБ); (3) VRAM +0,26 ГБ от `.02`
+  GPU-memory restore — сравнить с `VICTORY_TEXTURE_POOL=0/1` в паре; (4) повтор пары 3×3 для CI;
+  (5) `TEXTURE_POOL=1` вопрос R30 не закрыт; (6) перенос `#2814` (open-wait spin) поверх нашего
+  FAULT_SPIN.
+
+### 55.7. Гейты и артефакты
+
+- `cargo check --workspace` — 0 после merge/фиксов (`check-r31-merge.log`).
+- `cargo test --workspace -- --test-threads=1` (с `--skip warp_batch_charges_every_execution`,
+  `--skip host_list_budget_starts_empty_at_each_submission`, трёх `oracle_parity_*`): **28 наборов,
+  2 191 passed, 0 failed, 85 ignored** (`test-r31-final.log`; victory-gpu 931, victory-shader 462,
+  victory-hle 425, victory 84, остальные — мелкие). Флейк
+  `host::card_steps::tests::places_written_after_sending_are_learned` пойман один раз под
+  конкурентной нагрузкой (gh fetch/сборка) — отдельно и повторно зелёный (тот же флейк, что в R30).
+- Артефакты `audit\round31\`: `exe\` (R30 и R31), `saves-backup\` (+sha), `fluxer-delta-r31.md`,
+  `radar-r31.md`, `zslayer-board-r31.md/.html`, `run-measure-r31.ps1`, `run-ab-r31.ps1`,
+  `run-ab2-r31.ps1`, `analyze-r31.py`, `f1-measure.txt`, `f1-measure-series-s.txt`, `ab-r31.log`,
+  прогоны `run0-warm`…`run7-new3`, `shaders-r31.log`, `build-r31.log`, `test-r31-*.log`,
+  `p2811-send.patch`, `p2812.patch`, `p2813.patch`, `live-state-before.txt`, `cache-sync-r31.log`.
+
+
+

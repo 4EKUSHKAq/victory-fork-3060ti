@@ -26,7 +26,14 @@ title watchdog, and the new F1 menu. Round 30 keeps that base and ports the firs
 29.11 corpus over it (see the Round 30 rows below): the submission hot path (#2647/#2587/#2504), the
 write-watch fault spin, the 6-core thread sizing (#2783/#2334), dead render-target reclaim and the
 bounded idle sweep (#2361/#2549), and the pipeline retry on `E_OUTOFMEMORY` (#2616) that keeps a 32-GB
-host from losing 1 462 pipelines on a cold warm.
+host from losing 1 462 pipelines on a cold warm. Round 31 then moves the base itself to upstream's
+hotfix line **`v2026.11.29.04` (`f72cec77`)**: the 8 GiB XMem spare window and the 6.5 GB heap
+give-back (the `0x80000003` start crash, `.04`), the 393 216 dynamic descriptor slots and next-fit
+default, render-target aliasing off with depth twins made at once, the restored GPU-memory handling
+(idle list trimming, scratch release at landing, fetch shrinking), wave64 folding off by default
+(`VICTORY_WAVE_FOLDED=1` brings it back), the F1 "SAVE AND CLOSE GAME" rows, `host/membench.rs`, and
+NVIDIA PR #2811 (AVX2 non-temporal upload stores). The translator changed, so the shader cache is
+translated once with `victory shaders` after this update.
 
 ### What is tuned for an 8 GB card
 
@@ -37,13 +44,16 @@ host from losing 1 462 pipelines on a cold warm.
   render-target reserve 3 072 MiB, `room_percent` 90 %. The older "8 GB tuning" of the previous port
   (room 94 %, reserve `budget/4`) was measured at **2.2–2.5× worse frame time** on this base
   (HANDOFF §44.2) and was reverted; do not raise the room line.
-- **6-core CPU title affinity (Round 29, opt-in)**: upstream's hook maps the title's console processor
-  numbers onto the host's fastest cores, which is a no-op on an all-alike 6-core CPU: its masks
-  `0x00ff`/`0x1f00`/`0x3fff`/`0x2000` then put 8 workers on 4 physical cores and are refused with
-  `Err(87)` for bits 8–13. `VICTORY_TITLE_AFFINITY=spread6` (this fork, `c044bf05`, off by default)
-  spreads the console's 14 processors over the 6 cores: `0x00ff→0x055f`, `0x1f00→0x0aa2`,
-  `0x2000→0x0008`, `0x3fff→0x0fff`; a run logs `affinity: the title's thread mask, in mode Spread`.
-  Enable it with `-More @{VICTORY_TITLE_AFFINITY='spread6'}` until an in-game A/B proves it.
+- **6-core CPU title affinity (Round 31: on by default on this host)**: upstream's hook maps the
+  title's console processor numbers onto the host's fastest cores, which is a no-op on an all-alike
+  6-core CPU: its masks `0x00ff`/`0x1f00`/`0x3fff`/`0x2000` then put 8 workers on 4 physical cores and
+  are refused with `Err(87)` for bits 8–13. `spread6` (this fork, `c044bf05`) spreads the console's
+  14 processors over the 6 cores: `0x00ff→0x055f`, `0x1f00→0x0aa2`, `0x2000→0x0008`,
+  `0x3fff→0x0fff`; a run logs `affinity: the title's thread mask, in mode Spread`. Since Round 31 it
+  is the **default exactly where it fits** (one efficiency class, at most 12 logical processors —
+  the i5-10600's 6C/12T), so the live session no longer shows the `Err(87)` masks;
+  `VICTORY_TITLE_AFFINITY=fast` opts back into the old order. The three launchers name the switch so
+  a run log records the mode.
 - **Ports kept in this fork** on top of upstream: #1014 (GPU-read-only UAV sub-ranges are subtracted
   from the write tracking), #1038 (write-watch of large `XMem` blocks), #1118 (`XMem` commit retried
   after spare buffers are trimmed), the host-barrier flag mask (M12), and #1497.
@@ -60,7 +70,10 @@ host from losing 1 462 pipelines on a cold warm.
   `VICTORY_FAULT_SPIN=40` (a 40 µs spin on the write-watch lock before sleeping; on an RTX 3070 8 GB:
   +0.6 fps and three times fewer frames over 100 ms, 13hourstilliland in the 29.11 corpus), and
   `VICTORY_PROCESS_MEMORY=0` (the every-5-s address-space walk is diagnostics-only now: it was
-  1 514–1 607 ms a sweep and drove 222–272 ms p99 spikes, #2783).
+  1 514–1 607 ms a sweep and drove 222–272 ms p99 spikes, #2783), and, since Round 31, the title
+  affinity `spread6` on this 6C/12T host (see above). `VICTORY_SEND_WB` stays **off**: with the
+  ported AVX2 non-temporal copies (#2811) the write-back submission path still measured ~9 %
+  slower than the default write-combined one.
 - **`cache\images` is keyed by the layer build** (`build-<hash of victory.exe>`): a prepared image from
   another build stopped the title at its own breakpoint (`0x80000003`) a few seconds after start
   (`25aeb781`); an update now never reads older images. This was also what killed the R29 cross-build
@@ -83,6 +96,9 @@ host from losing 1 462 pipelines on a cold warm.
 | **Round 29**: 6-core title affinity `VICTORY_TITLE_AFFINITY=spread6` (opt-in) | the title's `Err(87)` masks become `0x1f00 - 0x0aa2`, `0x3fff - 0x0fff`, `0x2000 - 0x0008`, `0x00ff - 0x055f`; eight workers spread over all six physical cores (was four), the five recorders and the time-critical thread get their own processors |
 | **Round 30**: this build (`C104F4E8`) vs the R29 build (`F411CB64`), **clean fixed-scene pair** (same `v54` snapshot, same keys, no input after world entry, window `world + 90…205 s`, one session) | **11.09 vs 14.45 µs/draw p50 (−23.2 %)**, **108.0 vs 129.7 ms/frame p50 (−16.8 %)** at 9 730 vs 8 978 draws — the new build is faster with about 8 % more draws; `preparing` 73.9 vs 78.9 ms, copies 34.9 vs 34.1 ms, **copy-back 24.7 vs 21.5 ms (+3.2, still the open item)**, VRAM **median 6 743 vs 7 743 MB (−1.0 GB)**, peak 7 325 vs 7 822 MB; 0 frames over 200 ms in both; 0 crashes in 4 new-build runs |
 | **Round 30**: the first series with the old `…,150:Enter` key (that Enter lands at a different point of the opening in each arm, so the two arms diverge in `draws`) | not a like-for-like pair: `preparing` still fell 96–102 → 70–75 ms and VRAM 7 917 → 6 614–6 821 MB, but the wall-clock was parity/slightly worse; the key was dropped for the clean pair above, and the divergence is written down as an artifact of the harness, not of the build |
+| **Round 31**: this build (`7B77D020`, upstream `v2026.11.29.04` + `spread6` default) vs the R30 build (`C104F4E8`), **warm clean fixed-scene pair** (same `v54` snapshot, same keys, both arms warmed, window `world + 90…205 s`, one session, 22:52–23:00 UTC) | **10.63 vs 12.71 µs/draw p50 (−16.4 %)**, **86.8 vs 101.7 ms/frame p50 (−14.7 %)**, 11.6 vs 9.9 fps p50 at 8 166 vs 8 000 draws; `preparing` 65.5 ms in both, copies 30.9 vs 29.8 ms (83.3 vs 77.1 MB), copy-back 21.2 vs 20.6 ms; **0 frames over 100 ms out of 22 vs 15 of 22**; VRAM median 6 725 vs 6 465 MB (+0.26 GB, peak 6 800 vs 6 706), 0 crashes in 8 runs. The earlier non-warm runs of the same series (cold PSO library after the `.02` library-format change, scene drifting) are recorded in HANDOFF §55.5 and are not used |
+| **Round 31**: `VICTORY_SEND_WB=1` with the ported AVX2 non-temporal upload stores (#2811) vs the default write-combined path, same build and session | **still slower**: 17.21 vs 15.71 µs/draw (+9.5 %) at the 8 000-draws bucket, 18.23 vs 16.68 (+9.3 %) at 7 000 — write-back submission memory stays off; #2811 is compiled in and dormant (NVIDIA PR #2811 ← foxhound `6c67166d`, GPL-3.0-or-later) |
+| **Round 31**: Series S control (`--series-s`, DLSS quality) on the same 8 GB card, 200-s window | 8.9 fps p50 / 111.8 ms p50 at 3 263 draws (34.26 µs/draw — per draw costlier at 3× fewer draws), preparing 60.6 ms, copy-back 13.0 ms, VRAM median 6 489 / peak 7 362 MB, 12/21 frames over 100 ms, 0 over 200 ms, 0 crashes |
 
 The city at 10 000–13 000 `draws` is still the worst case: 7–13 fps, and this is the honest state of
 the fork — the port is not at 30 fps on an 8 GB card.

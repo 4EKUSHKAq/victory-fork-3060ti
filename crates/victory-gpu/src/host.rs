@@ -3861,6 +3861,18 @@ impl Deferred {
         self.filled.clear();
         self.constants.clear();
     }
+
+    /// Invalidates only recorded entries whose title range overlaps `[dst, dst + len)`.
+    fn title_written_range(&mut self, dst: usize, len: usize) {
+        if len == 0 {
+            return;
+        }
+        let end = dst.saturating_add(len);
+        self.refreshed.retain(|&(_, at, n)| end <= at || at.saturating_add(n) <= dst);
+        self.gpu_written.retain(|&(_, at, n)| end <= at || at.saturating_add(n) <= dst);
+        self.filled.retain(|&(at, n), _| end <= at || at.saturating_add(n) <= dst);
+        self.constants.retain(|&(at, n), _| end <= at || at.saturating_add(n) <= dst);
+    }
     /// Clears all recorded entries while preserving heap allocations for reuse.
     fn clear(&mut self) {
         give_chunks(std::mem::take(&mut self.plane_uploads));
@@ -4460,15 +4472,280 @@ fn split_send() -> bool {
         && host_made().is_some_and(|host| host.relay_copying().is_some())
 }
 
+/// Declared ranges passed from [`Host::card_take`] to [`Host::card_record`].
+/// When recording synchronously on the same thread ([`Host::card_before`]) and
+/// no picked writes need merging, borrows directly from the caller's slice so
+/// each submission avoids cloning every `(Arc<Shadow>, Vec<(usize, usize)>)`.
+enum CardDeclared<'a> {
+    Borrowed(&'a [Declared]),
+    Owned(Vec<Declared>),
+}
+
+impl CardDeclared<'_> {
+    fn is_empty(&self) -> bool {
+        match self {
+            Self::Borrowed(slice) => !slice.iter().any(|(shadow, _)| shadow.carded()),
+            Self::Owned(vec) => vec.is_empty(),
+        }
+    }
+
+    fn iter(&self) -> impl Iterator<Item = &Declared> {
+        let (slice, filter_carded) = match self {
+            Self::Borrowed(slice) => (*slice, true),
+            Self::Owned(vec) => (vec.as_slice(), false),
+        };
+        slice.iter().filter(move |(shadow, _)| !filter_carded || shadow.carded())
+    }
+
+    fn contains_shadow(&self, target: &std::sync::Arc<crate::shadow::Shadow>) -> bool {
+        self.iter().any(|(s, _)| std::sync::Arc::ptr_eq(s, target))
+    }
+}
+
+/// Look-only picked ranges passed from [`Host::card_take`] to
+/// [`Host::card_record`].
+enum CardLooked<'a> {
+    Borrowed(&'a [crate::picked::Range]),
+    Owned(Vec<crate::picked::Range>),
+}
+
+impl CardLooked<'_> {
+    fn is_empty(&self, declared: &CardDeclared<'_>) -> bool {
+        match self {
+            Self::Borrowed(slice) => !slice.iter().any(|l| !declared.contains_shadow(&l.0)),
+            Self::Owned(vec) => vec.is_empty(),
+        }
+    }
+
+    fn iter<'b>(&'b self, declared: &'b CardDeclared<'_>) -> impl Iterator<Item = &'b crate::picked::Range> + 'b {
+        let (slice, filter_declared) = match self {
+            Self::Borrowed(slice) => (*slice, true),
+            Self::Owned(vec) => (vec.as_slice(), false),
+        };
+        slice.iter().filter(move |l| !filter_declared || !declared.contains_shadow(&l.0))
+    }
+}
+
 /// What [`Host::submit`] took for copies in the card's memory, for
 /// [`Host::card_record`].
-struct CardTake {
-    declared: Vec<Declared>,
-    looked: Vec<crate::picked::Range>,
+struct CardTake<'a> {
+    declared: CardDeclared<'a>,
+    looked: CardLooked<'a>,
     sent_as: u64,
     dirty: Vec<(std::sync::Arc<crate::shadow::Shadow>, std::sync::Arc<Vec<(usize, usize)>>)>,
     whole: Vec<std::sync::Arc<crate::shadow::Shadow>>,
     own: Option<send::Own>,
+}
+
+/// Returns sorted, coalesced ranges for `ranges`: borrows `ranges` directly
+/// with zero heap allocations when it is already sorted and strictly disjoint
+/// (including the common 0- and 1-range cases), and otherwise sorts and
+/// coalesces in place inside `scratch`.
+fn normalized_ranges<'a>(
+    ranges: &'a [(usize, usize)],
+    scratch: &'a mut Vec<(usize, usize)>,
+) -> &'a [(usize, usize)] {
+    if ranges.windows(2).all(|w| w[0] <= w[1] && w[0].1 < w[1].0) {
+        return ranges;
+    }
+    scratch.clear();
+    scratch.extend_from_slice(ranges);
+    scratch.sort_unstable();
+    let mut write = 0usize;
+    for read in 0..scratch.len() {
+        let (from, to) = scratch[read];
+        if write > 0 && from <= scratch[write - 1].1 {
+            scratch[write - 1].1 = scratch[write - 1].1.max(to);
+        } else {
+            scratch[write] = (from, to);
+            write += 1;
+        }
+    }
+    scratch.truncate(write);
+    scratch.as_slice()
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+struct CardBatchKey {
+    buf_gpu: u64,
+    before_gpu: u64,
+    skew: u32,
+    size: u32,
+    mode: u32,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct CardBatchGroup {
+    key: CardBatchKey,
+    pieces: u64,
+    count: usize,
+    head: u32,
+    tail: u32,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct CardBatchNode {
+    idx: usize,
+    next: u32,
+}
+
+const CARD_BATCH_NO_NEXT: u32 = u32::MAX;
+const CARD_BATCH_LINEAR_LIMIT: usize = 8;
+const CARD_RECORD_SCRATCH_CAP: usize = 4096;
+
+/// Groups compare-list range indices by [`CardBatchKey`] in O(N) amortized
+/// time without per-group `Vec` allocations, preserving first-seen group order
+/// and insertion order within each group.
+#[derive(Default)]
+struct CardBatcher {
+    groups: Vec<CardBatchGroup>,
+    nodes: Vec<CardBatchNode>,
+    index: std::collections::HashMap<CardBatchKey, usize, std::hash::BuildHasherDefault<AddressHash>>,
+}
+
+impl CardBatcher {
+    fn clear(&mut self) {
+        self.groups.clear();
+        self.nodes.clear();
+        if !self.index.is_empty() {
+            self.index.clear();
+        }
+    }
+
+    fn shrink_if_oversized(&mut self) {
+        if self.groups.capacity() > CARD_RECORD_SCRATCH_CAP {
+            self.groups = Vec::new();
+        }
+        if self.nodes.capacity() > CARD_RECORD_SCRATCH_CAP {
+            self.nodes = Vec::new();
+        }
+        if self.index.capacity() > CARD_RECORD_SCRATCH_CAP {
+            self.index = Default::default();
+        }
+    }
+
+    fn push(&mut self, key: CardBatchKey, idx: usize, pieces: u64) {
+        debug_assert!(self.nodes.len() < CARD_BATCH_NO_NEXT as usize);
+        let node_idx = self.nodes.len() as u32;
+        self.nodes.push(CardBatchNode { idx, next: CARD_BATCH_NO_NEXT });
+        // Fast path: consecutive ranges for the same copy/skew/size/mode.
+        if let Some(last) = self.groups.last_mut()
+            && last.key == key
+        {
+            self.nodes[last.tail as usize].next = node_idx;
+            last.tail = node_idx;
+            last.pieces += pieces;
+            last.count += 1;
+            return;
+        }
+        let existing = if !self.index.is_empty() {
+            self.index.get(&key).copied()
+        } else {
+            self.groups.iter().position(|g| g.key == key)
+        };
+        if let Some(g) = existing {
+            let group = &mut self.groups[g];
+            self.nodes[group.tail as usize].next = node_idx;
+            group.tail = node_idx;
+            group.pieces += pieces;
+            group.count += 1;
+        } else {
+            let g = self.groups.len();
+            self.groups.push(CardBatchGroup {
+                key,
+                pieces,
+                count: 1,
+                head: node_idx,
+                tail: node_idx,
+            });
+            if !self.index.is_empty() {
+                self.index.insert(key, g);
+            } else if self.groups.len() > CARD_BATCH_LINEAR_LIMIT {
+                self.index.reserve(self.groups.len() * 2);
+                for (gi, grp) in self.groups.iter().enumerate() {
+                    self.index.insert(grp.key, gi);
+                }
+            }
+        }
+    }
+
+    fn groups(&self) -> &[CardBatchGroup] {
+        &self.groups
+    }
+
+    fn iter_group(&self, group: &CardBatchGroup) -> CardBatchIter<'_> {
+        CardBatchIter {
+            nodes: &self.nodes,
+            cur: group.head,
+        }
+    }
+}
+
+struct CardBatchIter<'a> {
+    nodes: &'a [CardBatchNode],
+    cur: u32,
+}
+
+impl Iterator for CardBatchIter<'_> {
+    type Item = usize;
+
+    #[inline]
+    fn next(&mut self) -> Option<usize> {
+        if self.cur == CARD_BATCH_NO_NEXT {
+            return None;
+        }
+        let node = self.nodes[self.cur as usize];
+        self.cur = node.next;
+        Some(node.idx)
+    }
+}
+
+type PreparedCardRange =
+    (std::sync::Arc<crate::shadow::Shadow>, usize, usize, crate::shadow::CardSpan, bool, bool, bool);
+
+#[derive(Default)]
+struct CardRecordScratch {
+    ranges: Vec<(usize, usize)>,
+    prepared: Vec<PreparedCardRange>,
+    batcher: CardBatcher,
+}
+
+impl CardRecordScratch {
+    fn reset(&mut self) {
+        self.ranges.clear();
+        self.prepared.clear();
+        self.batcher.clear();
+        if self.ranges.capacity() > CARD_RECORD_SCRATCH_CAP {
+            self.ranges = Vec::new();
+        }
+        if self.prepared.capacity() > CARD_RECORD_SCRATCH_CAP {
+            self.prepared = Vec::new();
+        }
+        self.batcher.shrink_if_oversized();
+    }
+}
+
+thread_local! {
+    static CARD_RECORD_SCRATCH: std::cell::Cell<Option<CardRecordScratch>> = const { std::cell::Cell::new(None) };
+}
+
+struct CardRecordScratchGuard(CardRecordScratch);
+
+impl CardRecordScratchGuard {
+    fn take() -> Self {
+        let mut s = CARD_RECORD_SCRATCH.with(|c| c.take()).unwrap_or_default();
+        s.ranges.clear();
+        s.prepared.clear();
+        s.batcher.clear();
+        Self(s)
+    }
+}
+
+impl Drop for CardRecordScratchGuard {
+    fn drop(&mut self) {
+        self.0.reset();
+        CARD_RECORD_SCRATCH.with(|c| c.set(Some(std::mem::take(&mut self.0))));
+    }
 }
 
 /// A published submission ([`split_send`]), for [`sender`].
@@ -4481,7 +4758,7 @@ struct Handoff {
     /// another part begins.
     firsts: Vec<usize>,
     parts: Vec<usize>,
-    take: Option<CardTake>,
+    take: Option<CardTake<'static>>,
     flown: bool,
     heaps: crate::descriptor::SyncedHeaps,
     /// The slots its steps on the card fill ([`off_line`]).
@@ -5550,6 +5827,19 @@ unsafe fn wait_host_fence(fence: &ID3D12Fence, target: u64, event: HANDLE, conte
     }
 }
 
+/// Whether the `victory-late-wait` helper thread started successfully.
+static HELPER_ALIVE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Offload `land()` (resetting and recycling landed host command lists) to
+/// `late_helper` when `relay()` is active (`VICTORY_HELPER_LAND=0` restores
+/// synchronous recycling on the submitting thread).
+fn helper_land() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_HELPER_LAND").is_none_or(|v| v != "0"))
+        && relay()
+        && HELPER_ALIVE.load(Ordering::Acquire)
+}
+
 /// The thread that settles the flights once the card has run them all
 /// ([`late`]): without it a bottom-of-pipe write would reach the title only
 /// at the next call that settles, and a title thread that polls such a
@@ -5565,6 +5855,7 @@ fn late_helper() {
         tracing::warn!("no event for the thread that settles submissions sent ahead");
         return;
     };
+    HELPER_ALIVE.store(true, Ordering::Release);
     loop {
         let target = {
             let mut line = line();
@@ -6894,10 +7185,20 @@ impl Host {
     /// `picked`: ranges that may be written too, and ranges to look at
     /// (`crate::picked`).
     fn card_before(&self, declared: &[Declared], picked: &crate::picked::Ranges, flown: bool) -> Option<CardPlan> {
+        if !crate::shadow::cards() {
+            return None;
+        }
         // With the relay: the order of the queue is held from here until
         // what is taken is on the queue, and the taking is numbered.
         let mut order = relay().then(|| QUEUE_ORDER.lock().unwrap_or_else(|e| e.into_inner()));
-        let take = self.card_take(declared, picked, order.as_deref_mut())?;
+        let card_declared = if crate::picked::lands() && !picked.written.is_empty() {
+            let owned: Vec<Declared> = declared.iter().filter(|(shadow, _)| shadow.carded()).cloned().collect();
+            CardDeclared::Owned(crate::picked::with(owned, &picked.written))
+        } else {
+            CardDeclared::Borrowed(declared)
+        };
+        let looked = CardLooked::Borrowed(&picked.looked);
+        let take = self.card_take_prepared(card_declared, looked, order.as_deref_mut())?;
         self.card_record(take, order, flown)
     }
 
@@ -6905,17 +7206,36 @@ impl Host {
     /// sides is taken, numbered with `order` (the order of the queue, which
     /// the caller holds), with its bytes as they are now ([`send`]); copies
     /// declared for the first time get the buffers of their hashes.
-    fn card_take(&self, declared: &[Declared], picked: &crate::picked::Ranges, order: Option<&mut u64>) -> Option<CardTake> {
-        use std::sync::Arc;
+    fn card_take(&self, declared: &[Declared], picked: &crate::picked::Ranges, order: Option<&mut u64>) -> Option<CardTake<'static>> {
         if !crate::shadow::cards() {
             return None;
         }
         // The ranges this submission's shaders may write, per copy.
-        let declared: Vec<Declared> = declared.iter().filter(|(shadow, _)| shadow.carded()).cloned().collect();
-        let declared = if crate::picked::lands() { crate::picked::with(declared, &picked.written) } else { declared };
+        let owned: Vec<Declared> = declared.iter().filter(|(shadow, _)| shadow.carded()).cloned().collect();
+        let owned = if crate::picked::lands() && !picked.written.is_empty() {
+            crate::picked::with(owned, &picked.written)
+        } else {
+            owned
+        };
+        let card_declared = CardDeclared::Owned(owned);
         // (Of a copy with a declared range here, that says it.)
-        let looked: Vec<crate::picked::Range> =
-            picked.looked.iter().filter(|l| !declared.iter().any(|(s, _)| Arc::ptr_eq(s, &l.0))).cloned().collect();
+        let looked = if picked.looked.is_empty() {
+            CardLooked::Owned(Vec::new())
+        } else {
+            CardLooked::Owned(
+                picked.looked.iter().filter(|l| !card_declared.contains_shadow(&l.0)).cloned().collect(),
+            )
+        };
+        self.card_take_prepared(card_declared, looked, order)
+    }
+
+    fn card_take_prepared<'a>(
+        &self,
+        declared: CardDeclared<'a>,
+        looked: CardLooked<'a>,
+        order: Option<&mut u64>,
+    ) -> Option<CardTake<'a>> {
+        use std::sync::Arc;
         let sent_as = match order {
             Some(order) => {
                 *order += 1;
@@ -6926,7 +7246,7 @@ impl Host {
         let gathering = crate::timeline::span("copies in the card's memory: what changed");
         let mut dirty = crate::shadow::card_dirty(sent_as);
         gathering.end();
-        if declared.is_empty() && dirty.is_empty() && looked.is_empty() {
+        if declared.is_empty() && dirty.is_empty() && looked.is_empty(&declared) {
             return None;
         }
         // (Not under CARD_WORK's lock, which the thread that sends holds while
@@ -6937,7 +7257,7 @@ impl Host {
         // A copy whose shader writes are declared for the first time gets
         // its bytes from before, whole.
         let mut whole: Vec<Arc<crate::shadow::Shadow>> = Vec::new();
-        for shadow in declared.iter().map(|d| &d.0).chain(looked.iter().map(|l| &l.0)) {
+        for shadow in declared.iter().map(|d| &d.0).chain(looked.iter(&declared).map(|l| &l.0)) {
             if shadow.card_make_before(|size| {
                 let before = self.uav_buffer(crate::shadow::card_hash_bytes(size))?;
                 name(&before, || "title buffer on the card, hashes of its pieces".into());
@@ -6966,7 +7286,7 @@ impl Host {
     /// [`Host::card_before`]'s second half: the list that sends what was
     /// taken goes to the queue (`order`, if held, is let go once it is
     /// there), and the compare of the declared ranges is recorded.
-    fn card_record(&self, take: CardTake, order: Option<std::sync::MutexGuard<'_, u64>>, flown: bool) -> Option<CardPlan> {
+    fn card_record(&self, take: CardTake<'_>, order: Option<std::sync::MutexGuard<'_, u64>>, flown: bool) -> Option<CardPlan> {
         use std::sync::Arc;
         let CardTake {
             declared,
@@ -7164,21 +7484,15 @@ impl Host {
         // Each byte once, as the copy-back joins the declared ranges. Prepare
         // the merged spans outside `CARD_WORK` so the lock is held only to
         // reserve slots in `differs` and pop a pooled compare list.
-        let mut prepared_ranges: Vec<(Arc<crate::shadow::Shadow>, usize, usize, crate::shadow::CardSpan, bool, bool, bool)> = Vec::new();
-        for (shadow, ranges) in &declared {
-            let mut sorted = ranges.clone();
-            sorted.sort_unstable();
-            let mut spans: Vec<(usize, usize)> = Vec::new();
-            for (from, to) in sorted {
-                match spans.last_mut() {
-                    Some(last) if from <= last.1 => last.1 = last.1.max(to),
-                    _ => spans.push((from, to)),
-                }
+        let mut scratch = CardRecordScratchGuard::take();
+        for (shadow, ranges) in declared.iter() {
+            if ranges.is_empty() {
+                continue;
             }
             let twin = shadow.card_has_before();
             let lazy_copy = twin && lazy::on(shadow);
             let start = shadow.span().0 as usize;
-            for (from, to) in spans {
+            for &(from, to) in normalized_ranges(ranges, &mut scratch.0.ranges) {
                 let Some(span) = shadow.card_span(from, to) else {
                     continue;
                 };
@@ -7190,11 +7504,11 @@ impl Host {
                             continue;
                         }
                         let span = shadow.card_run(lo, hi);
-                        prepared_ranges.push((shadow.clone(), start + lo, start + hi, span, true, false, true));
+                        scratch.0.prepared.push((shadow.clone(), start + lo, start + hi, span, true, false, true));
                     }
                     continue;
                 }
-                prepared_ranges.push((shadow.clone(), from, to, span, twin, false, false));
+                scratch.0.prepared.push((shadow.clone(), from, to, span, twin, false, false));
             }
         }
         // `lazy`: the pieces forced by a send and the sweep's next ones, of
@@ -7213,14 +7527,14 @@ impl Host {
                 let start = shadow.span().0 as usize;
                 for span in lazy::sweep(shadow) {
                     let (from, to) = (start + span.from as usize, start + span.to as usize);
-                    prepared_ranges.push((shadow.clone(), from, to, span, true, false, true));
+                    scratch.0.prepared.push((shadow.clone(), from, to, span, true, false, true));
                 }
             }
         }
-        for (shadow, from, len) in &looked {
+        for (shadow, from, len) in looked.iter(&declared) {
             let twin = shadow.card_has_before();
             if twin && let Some(span) = shadow.card_span(*from, from + len) {
-                prepared_ranges.push((shadow.clone(), *from, from + len, span, true, true, false));
+                scratch.0.prepared.push((shadow.clone(), *from, from + len, span, true, true, false));
             }
         }
         let check_prelude = {
@@ -7228,7 +7542,8 @@ impl Host {
             let work = work.as_mut()?;
             let mut at = work.taken;
             let mut any_compared = false;
-            for (shadow, from, to, span, twin, picked_range, lazy) in prepared_ranges {
+            plan.ranges.reserve(scratch.0.prepared.len());
+            for (shadow, from, to, span, twin, picked_range, lazy) in scratch.0.prepared.drain(..) {
                 let fits = u64::from(at + span.pieces) * 4 <= shared.differs.2;
                 if picked_range && !fits {
                     continue;
@@ -7282,15 +7597,7 @@ impl Host {
                     if card_batch() {
                         // Group compared ranges by `(buf_gpu, before_gpu, skew, size, mode)`
                         // for one batched dispatch per copy and mode.
-                        #[derive(PartialEq, Eq)]
-                        struct BatchKey {
-                            buf_gpu: u64,
-                            before_gpu: u64,
-                            skew: u32,
-                            size: u32,
-                            mode: u32,
-                        }
-                        let mut groups: Vec<(BatchKey, u64, Vec<usize>)> = Vec::new();
+                        let batcher = &mut scratch.0.batcher;
                         for (idx, r) in plan.ranges.iter().enumerate() {
                             if !r.compared || r.span.pieces == 0 {
                                 continue;
@@ -7303,27 +7610,23 @@ impl Host {
                             // (`lazy`'s keep what they find: a piece left out
                             // keeps its old hashes, one compared takes new ones.)
                             let mode = if r.lazy || flown && !r.picked { 2 } else { 1 };
-                            let key = BatchKey {
+                            let key = CardBatchKey {
                                 buf_gpu: r.shadow.buffer_gpu(),
                                 before_gpu,
                                 skew: r.span.skew,
                                 size: size as u32,
                                 mode,
                             };
-                            if let Some((_, pieces, indices)) = groups.iter_mut().find(|(k, _, _)| *k == key) {
-                                *pieces += u64::from(r.span.pieces);
-                                indices.push(idx);
-                            } else {
-                                groups.push((key, u64::from(r.span.pieces), vec![idx]));
-                            }
+                            batcher.push(key, idx, u64::from(r.span.pieces));
                         }
                         let jobs_gpu = shared.jobs.0.GetGPUVirtualAddress();
                         let jobs_cap = (shared.jobs.2 / 8) as u32;
                         let mut bound_batch: Option<bool> = None;
                         let mut last_bound = (0u64, 0u64);
-                        for (key, total_pieces_u64, indices) in groups {
-                            let batch_pieces = (indices.len() > 1)
-                                .then(|| u32::try_from(total_pieces_u64).ok())
+                        for group in batcher.groups() {
+                            let key = group.key;
+                            let batch_pieces = (group.count > 1)
+                                .then(|| u32::try_from(group.pieces).ok())
                                 .flatten()
                                 .and_then(|t| Some((t, take_card_jobs(t, jobs_cap, &mut out_counted)?)));
                             if let Some((total_pieces, first_job)) = batch_pieces {
@@ -7341,7 +7644,7 @@ impl Host {
                                     last_bound = (key.buf_gpu, key.before_gpu);
                                 }
                                 let mut out = (shared.jobs.1 as *mut [u32; 2]).add(first_job as usize);
-                                for idx in indices {
+                                for idx in batcher.iter_group(group) {
                                     let r = &plan.ranges[idx];
                                     for p in 0..r.span.pieces {
                                         out.write([r.span.first + p, (r.at + p) * 4]);
@@ -7364,7 +7667,7 @@ impl Host {
                                     list.SetComputeRootUnorderedAccessView(2, key.before_gpu);
                                     last_bound = (key.buf_gpu, key.before_gpu);
                                 }
-                                for idx in indices {
+                                for idx in batcher.iter_group(group) {
                                     let r = &plan.ranges[idx];
                                     card_pass(list, &r.span, key.size, r.at, key.mode);
                                     CARD_PASSES[2].fetch_add(1, Ordering::Relaxed);
@@ -8301,9 +8604,10 @@ impl Host {
             LINE_MOVED.notify_one();
         }
         drop(submitted);
-        // Published: the helper thread does it, poked by every landing
-        // ([`late_helper`]), and this one goes on to the next submission.
-        if !apart {
+        // Published or with `helper_land()`: `late_helper` (poked by `relay_land`)
+        // resets and recycles landed lists off the submitting thread; keep a
+        // high-water cap so bursts never pile up if the helper lags.
+        if !apart && (!helper_land() || line().landed.len() > 32) {
             let _landing = crate::timeline::span("landed lists reset and given back");
             land();
         }
@@ -8854,7 +9158,11 @@ impl Host {
         // One write-watch asking for everything the submission refreshes
         // (`VICTORY_ASK_ONCE`): per copy, the span of its refreshed ranges.
         if crate::watch::once() {
-            batch.copy_spans(runs);
+            if asked_first.is_none() {
+                batch.copy_spans(runs);
+            } else if let Some(ref own_taken) = own {
+                batch.copy_spans_extend(own_taken.list());
+            }
             let Batch { spans, ranges, .. } = &mut batch;
             ranges.clear();
             ranges.extend(spans.iter().filter(|s| s.0.asked_ahead()).map(|s| (s.1, s.2)));
@@ -10679,7 +10987,7 @@ impl HostList {
         deferred
             .copies
             .push(Step::Copy(dst as usize, src as usize, len));
-        deferred.title_written();
+        deferred.title_written_range(copy_dst, len);
         self.changed_something();
     }
 
@@ -11389,8 +11697,7 @@ impl HostList {
                     {
                         copies += 1;
                     }
-                    batch.fill();
-                    batch.title_written();
+                    batch.title_written_range(dst, len);
                     // Into a heap's records: the rounds asked for earlier
                     // did not see it (`crate::heap_marks`).
                     if crate::heap_marks::on() && crate::descriptor::in_shader_heap(dst, len) {
@@ -11413,13 +11720,13 @@ impl HostList {
                         copies += 1;
                     }
                     crate::port::filled(src, len);
-                    if let Some(f) = batch.forwards.iter().find(|f| f.fill == (n, i))
-                        && let Some((_, from)) = batch.kept.iter().find(|k| k.0 == f.copy)
+                    if let Some((copy, at)) = batch.find_forward_fill(n, i)
+                        && let Some((_, from)) = batch.kept.iter().find(|k| k.0 == copy)
                     {
                         let started = std::time::Instant::now();
                         // SAFETY: the fill's upload memory, `len` bytes; its
                         // bytes lie inside the copy's.
-                        unsafe { std::ptr::copy_nonoverlapping(from[f.at..f.at + len].as_ptr(), dst as *mut u8, len) };
+                        unsafe { std::ptr::copy_nonoverlapping(from[at..at + len].as_ptr(), dst as *mut u8, len) };
                         place::STATS[4].fetch_add(1, Ordering::Relaxed);
                         (started, len)
                     } else if wide_fills() {
@@ -11438,11 +11745,10 @@ impl HostList {
                         crate::heap_marks::prep_wrote();
                     }
                     let free = !touches(air, p.src, p.src + p.len) && !touches(air, p.dst, p.dst + p.len);
-                    batch.fill();
                     if free {
-                        batch.title_written();
+                        batch.title_written_range(p.dst, p.len);
                     }
-                    let kept = batch.forwards.iter().any(|f| f.copy == (n, i));
+                    let kept = batch.has_forward_copy(n, i);
                     match p.prepare(free, kept) {
                         Some((bytes, true)) => {
                             if kept {
@@ -11508,7 +11814,7 @@ impl HostList {
                     continue;
                 }
                 Step::Texture(staging) => {
-                    if batch.texture_due(staging) {
+                    if batch.staging_due(staging) {
                         batch.due.push(staging.clone());
                         if !wide_textures() {
                             batch.refresh_textures();
@@ -11924,9 +12230,13 @@ struct Batch {
     /// for every refresh of a submission was tens of millions of
     /// comparisons a frame.
     index: ByCopy<usize>,
+    /// Consecutive-copy cache `(shadow_ptr, index_in_refreshes)` for [`Batch::add`].
+    last_add: (usize, usize),
     /// Staging buffers (by address) refreshed since the last title write,
     /// or due to be.
     textures: std::collections::HashSet<usize, std::hash::BuildHasherDefault<AddressHash>>,
+    /// Address spans of active entries in `textures`: `(ptr, mem_start, mem_end)`.
+    texture_ranges: Vec<(usize, usize, usize)>,
     /// Those due ([`Batch::refresh_textures`]).
     due: Vec<std::sync::Arc<crate::texture::Staging>>,
     /// What copies at their place in the submission's lists put into title
@@ -11937,10 +12247,14 @@ struct Batch {
     /// Fills that take a copy's bytes ([`place::forwards`]), and the bytes
     /// of those copies, by their place.
     forwards: Vec<place::Forward>,
+    forward_cursor: usize,
     kept: Vec<((usize, usize), Vec<u8>)>,
     /// Copies (by address) brought up to date ahead of the steps, and the
     /// range (from, to) ([`Batch::refresh_ahead`]).
     ahead: ByCopy<(usize, usize)>,
+    /// Title ranges `[from, to)` written since `refresh_front` (kept sorted
+    /// and merged) so unrelated entries in `ahead` survive `Step::Copy`.
+    title_writes: Vec<(usize, usize)>,
     /// Reusable snapshot of `watch`'s `ahead` ranges across flushes (zero alloc).
     ahead_snap: Vec<(usize, usize)>,
     /// `ahead` holds everything the submission refreshes
@@ -12271,13 +12585,17 @@ impl Batch {
     fn give_back(mut self) {
         self.refreshes.clear();
         self.index.clear();
+        self.last_add = (0, 0);
         self.textures.clear();
+        self.texture_ranges.clear();
         self.due.clear();
         self.placed.clear();
         self.forwards.clear();
+        self.forward_cursor = 0;
         self.kept.clear();
         self.fills.clear();
         self.ahead.clear();
+        self.title_writes.clear();
         self.front = false;
         self.spans.clear();
         self.spans_at.clear();
@@ -12317,34 +12635,37 @@ impl Batch {
     /// shaders may be writing are looked at ([`Batch::stale_under_flights`]).
     /// One walk over the steps for both, where there were two, each with a
     /// table of its own.
+    fn copy_spans_extend(&mut self, list: &HostList) {
+        let mut last = (0, 0);
+        for step in &list.deferred().copies {
+            let Step::Refresh(shadow, address, len) = step else {
+                continue;
+            };
+            let (from, to) = (*address, *address + *len);
+            let key = std::sync::Arc::as_ptr(shadow) as usize;
+            let at = if last.0 == key && key != 0 {
+                last.1
+            } else {
+                match self.spans_at.entry(key) {
+                    std::collections::hash_map::Entry::Occupied(at) => *at.get(),
+                    std::collections::hash_map::Entry::Vacant(place) => {
+                        place.insert(self.spans.len());
+                        self.spans.push((shadow.clone(), from, to));
+                        self.spans.len() - 1
+                    }
+                }
+            };
+            last = (key, at);
+            let span = &mut self.spans[at];
+            (span.1, span.2) = (span.1.min(from), span.2.max(to));
+        }
+    }
+
     fn copy_spans(&mut self, runs: &[&HostList]) {
         self.spans.clear();
         self.spans_at.clear();
-        // (Most come several times on end.)
-        let mut last = (0, 0);
         for list in runs {
-            for step in &list.deferred().copies {
-                let Step::Refresh(shadow, address, len) = step else {
-                    continue;
-                };
-                let (from, to) = (*address, *address + *len);
-                let key = std::sync::Arc::as_ptr(shadow) as usize;
-                let at = if last.0 == key && key != 0 {
-                    last.1
-                } else {
-                    match self.spans_at.entry(key) {
-                        std::collections::hash_map::Entry::Occupied(at) => *at.get(),
-                        std::collections::hash_map::Entry::Vacant(place) => {
-                            place.insert(self.spans.len());
-                            self.spans.push((shadow.clone(), from, to));
-                            self.spans.len() - 1
-                        }
-                    }
-                };
-                last = (key, at);
-                let span = &mut self.spans[at];
-                (span.1, span.2) = (span.1.min(from), span.2.max(to));
-            }
+            self.copy_spans_extend(list);
         }
     }
 
@@ -12358,16 +12679,26 @@ impl Batch {
     fn add(&mut self, shadow: &std::sync::Arc<crate::shadow::Shadow>, address: usize, len: usize) {
         let end = address + len;
         let key = std::sync::Arc::as_ptr(shadow) as usize;
-        if self.ahead.get(&key).is_some_and(|&(from, to)| from <= address && end <= to) {
+        if self.ahead.get(&key).is_some_and(|&(from, to)| from <= address && end <= to)
+            && !touches(&self.title_writes, address, end)
+        {
+            return;
+        }
+        if self.last_add.0 == key && key != 0 && self.last_add.1 < self.refreshes.len() {
+            let r = &mut self.refreshes[self.last_add.1];
+            (r.1, r.2) = (r.1.min(address), r.2.max(end));
             return;
         }
         match self.index.get(&key) {
             Some(&at) => {
+                self.last_add = (key, at);
                 let r = &mut self.refreshes[at];
                 (r.1, r.2) = (r.1.min(address), r.2.max(end));
             }
             None => {
-                self.index.insert(key, self.refreshes.len());
+                let at = self.refreshes.len();
+                self.index.insert(key, at);
+                self.last_add = (key, at);
                 self.refreshes.push((shadow.clone(), address, end));
             }
         }
@@ -12378,15 +12709,17 @@ impl Batch {
     fn flush_one(&mut self, shadow: &std::sync::Arc<crate::shadow::Shadow>) {
         // From here on it is refreshed around what the shaders write. (What
         // is in front of all the steps was, up to here.)
+        let key = std::sync::Arc::as_ptr(shadow) as usize;
         if !self.front {
-            self.ahead.remove(&(std::sync::Arc::as_ptr(shadow) as usize));
+            self.ahead.remove(&key);
         }
         if self.refreshes.is_empty() {
             return;
         }
-        let Some(at) = self.index.remove(&(std::sync::Arc::as_ptr(shadow) as usize)) else {
+        let Some(at) = self.index.remove(&key) else {
             return;
         };
+        self.last_add = (0, 0);
         let (shadow, from, to) = self.refreshes.swap_remove(at);
         // The last entry took its place.
         if let Some(moved) = self.refreshes.get(at) {
@@ -12421,12 +12754,130 @@ impl Batch {
         self.textures.insert(std::sync::Arc::as_ptr(staging) as *const () as usize)
     }
 
-    /// Before a step that writes title memory: pending refreshes are done
+    fn staging_due(&mut self, staging: &std::sync::Arc<crate::texture::Staging>) -> bool {
+        if self.texture_due(staging) {
+            let (at, len) = staging.memory();
+            self.texture_ranges.push((std::sync::Arc::as_ptr(staging) as usize, at, at.saturating_add(len)));
+            true
+        } else {
+            false
+        }
+    }
+
+    fn find_forward_fill(&mut self, list_idx: usize, step_idx: usize) -> Option<((usize, usize), usize)> {
+        if self.forwards.is_empty() {
+            return None;
+        }
+        while self.forward_cursor < self.forwards.len() && self.forwards[self.forward_cursor].fill < (list_idx, step_idx) {
+            self.forward_cursor += 1;
+        }
+        self.forwards
+            .get(self.forward_cursor)
+            .filter(|f| f.fill == (list_idx, step_idx))
+            .map(|f| (f.copy, f.at))
+    }
+
+    fn has_forward_copy(&self, list_idx: usize, step_idx: usize) -> bool {
+        !self.forwards.is_empty() && self.forwards.iter().any(|f| f.copy == (list_idx, step_idx))
+    }
+
+    /// Before a step that writes arbitrary title memory: pending refreshes are done
     /// first, and textures are checked again after it.
     fn title_written(&mut self) {
         self.flush();
         self.ahead.clear();
+        self.title_writes.clear();
         self.textures.clear();
+        self.texture_ranges.clear();
+    }
+
+    /// Range-scoped invalidation for `Step::Copy` and `Step::Placed`: flushes
+    /// only pending fills, textures, and refreshes whose source overlaps
+    /// `[dst, dst + len)` and records the range so disjoint `ahead` entries
+    /// stay valid across the submission.
+    fn title_written_range(&mut self, dst: usize, len: usize) {
+        if len == 0 {
+            return;
+        }
+        let end = dst.saturating_add(len);
+        // 1. Flush only pending fills whose source overlaps `[dst, end)`.
+        if !self.fills.is_empty() {
+            let mut started = None;
+            let mut i = 0;
+            while i < self.fills.len() {
+                let (fdst, fsrc, flen) = self.fills[i];
+                if fsrc < end && dst < fsrc.saturating_add(flen) {
+                    started.get_or_insert_with(std::time::Instant::now);
+                    self.fills.swap_remove(i);
+                    copy_mapped(fdst as *mut u8, fsrc as *const u8, flen, false);
+                } else {
+                    i += 1;
+                }
+            }
+            if let Some(started) = started {
+                let took = started.elapsed();
+                PREPARING[0].fetch_add(took.as_micros() as u64, Ordering::Relaxed);
+                SPLIT[7].fetch_add(took.as_nanos() as u64, Ordering::Relaxed);
+            }
+        }
+        // 2. Refresh pending staging textures overlapping `[dst, end)` and
+        // drop only overlapping entries from `self.textures`.
+        if !self.due.is_empty() {
+            let mut i = 0;
+            while i < self.due.len() {
+                let (at, mlen) = self.due[i].memory();
+                if at < end && dst < at.saturating_add(mlen) {
+                    let staging = self.due.swap_remove(i);
+                    staging.refresh();
+                } else {
+                    i += 1;
+                }
+            }
+        }
+        if !self.texture_ranges.is_empty() {
+            let mut i = 0;
+            while i < self.texture_ranges.len() {
+                let (ptr, at, mend) = self.texture_ranges[i];
+                if at < end && dst < mend {
+                    self.textures.remove(&ptr);
+                    self.texture_ranges.swap_remove(i);
+                } else {
+                    i += 1;
+                }
+            }
+        }
+        // 3. Flush only pending refreshes overlapping `[dst, end)`.
+        if !self.refreshes.is_empty() {
+            let mut began = None;
+            let mut flushed = 0u64;
+            let mut i = 0;
+            let light = crate::watch::light();
+            while i < self.refreshes.len() {
+                let (_, from, to) = self.refreshes[i];
+                if from < end && dst < to {
+                    began.get_or_insert_with(std::time::Instant::now);
+                    self.last_add = (0, 0);
+                    let (shadow, from, to) = self.refreshes.swap_remove(i);
+                    self.index.remove(&(std::sync::Arc::as_ptr(&shadow) as usize));
+                    if let Some(moved) = self.refreshes.get(i) {
+                        self.index.insert(std::sync::Arc::as_ptr(&moved.0) as usize, i);
+                    }
+                    if !(light && shadow.nothing_new(from, to - from)) {
+                        Self::update(&shadow, from, to);
+                    }
+                    flushed += 1;
+                } else {
+                    i += 1;
+                }
+            }
+            if let Some(began) = began {
+                SPLIT[6].fetch_add(began.elapsed().as_nanos() as u64, Ordering::Relaxed);
+                FLUSHES[0].fetch_add(1, Ordering::Relaxed);
+                FLUSHES[1].fetch_add(flushed, Ordering::Relaxed);
+            }
+        }
+        // 4. Record `[dst, end)` in sorted, non-overlapping `self.title_writes`.
+        join_ranges(&mut self.title_writes, [(dst, end)]);
     }
 
     /// Before the steps of `runs` ([`refresh_front`]), a new part of the
@@ -12450,7 +12901,7 @@ impl Batch {
                     }
                     Step::GpuWrite(shadow, ..) => self.touches.push(Touch::Write(std::sync::Arc::as_ptr(shadow) as usize)),
                     Step::Texture(staging) if wide_textures() => {
-                        if self.texture_due(staging) {
+                        if self.staging_due(staging) {
                             due.push(staging.clone());
                         }
                     }
@@ -12495,7 +12946,9 @@ impl Batch {
                 let mut same = crate::shadow::nothing_new_all(spans.iter().map(|(shadow, from, to)| (&**shadow, *from, *to))).into_iter();
                 spans.retain(|_| !same.next().unwrap_or(false));
             } else {
-                spans.retain(|(shadow, from, to)| !shadow.nothing_new(*from, *to - *from));
+                crate::watch::ahead_snapshot_into(&mut self.ahead_snap);
+                let ahead = &self.ahead_snap;
+                spans.retain(|(shadow, from, to)| !shadow.nothing_new_with(ahead, *from, *to - *from));
             }
             let skipped = (all - spans.len()) as u64;
             if skipped != 0 {
@@ -12524,7 +12977,6 @@ impl Batch {
         if ahead {
             crate::watch::ahead_snapshot_into(&mut self.ahead_snap);
         }
-        let ahead_snap = &self.ahead_snap;
         FLUSHES[3].fetch_add(spans.len() as u64, Ordering::Relaxed);
         // (The textures one to a thread; the copies as `VICTORY_WIDE_CHUNK` says.)
         crate::shadow::wide_each_scoped(spans.len() + due.len(), 1, &|lo, hi| {
@@ -12544,9 +12996,10 @@ impl Batch {
         }
         // The time counted is the time it took, not the threads' sum.
         let took = started.elapsed().as_micros() as u64;
-        let summed = [0, 2].map(|i| PREPARING[i].load(Ordering::Relaxed)).iter().zip(before).map(|(now, was)| now.saturating_sub(was)).collect::<Vec<_>>();
-        PREPARING[2].fetch_sub(summed[1], Ordering::Relaxed);
-        PREPARING[0].fetch_sub(summed[0], Ordering::Relaxed);
+        let summed_copies = PREPARING[0].load(Ordering::Relaxed).saturating_sub(before[0]);
+        let summed_textures = PREPARING[2].load(Ordering::Relaxed).saturating_sub(before[1]);
+        PREPARING[2].fetch_sub(summed_textures, Ordering::Relaxed);
+        PREPARING[0].fetch_sub(summed_copies, Ordering::Relaxed);
         PREPARING[0].fetch_add(took, Ordering::Relaxed);
         SPLIT[6].fetch_add(started.elapsed().as_nanos() as u64, Ordering::Relaxed);
     }
@@ -12648,6 +13101,7 @@ impl Batch {
     fn flush(&mut self) {
         self.refresh_textures();
         self.index.clear();
+        self.last_add = (0, 0);
         if self.refreshes.is_empty() {
             return;
         }
@@ -12677,7 +13131,8 @@ impl Batch {
                 let mut same = crate::shadow::nothing_new_all(self.refreshes.iter().map(|(shadow, from, to)| (&**shadow, *from, *to))).into_iter();
                 self.refreshes.retain(|_| !same.next().unwrap_or(false));
             } else {
-                self.refreshes.retain(|(shadow, from, to)| !shadow.nothing_new(*from, *to - *from));
+                let ahead = &self.ahead_snap;
+                self.refreshes.retain(|(shadow, from, to)| !shadow.nothing_new_with(ahead, *from, *to - *from));
             }
             crate::cores::log::note(crate::cores::log::COPIES, started.elapsed().as_micros() as u64);
             PREPARING[0].fetch_add(started.elapsed().as_micros() as u64, Ordering::Relaxed);
@@ -17356,6 +17811,447 @@ mod batch {   // Batch::texture_due lives here; `mod tests` is already taken at 
         assert_eq!(spare_trim_to(false, true), 0);
         // Commit critical wins over plenty free: it is the harder state.
         assert_eq!(spare_trim_to(true, true), SPARE_MOST);
+    }
+
+    fn reference_normalize_ranges(ranges: &[(usize, usize)]) -> Vec<(usize, usize)> {
+        let mut sorted = ranges.to_vec();
+        sorted.sort_unstable();
+        let mut spans: Vec<(usize, usize)> = Vec::new();
+        for (from, to) in sorted {
+            match spans.last_mut() {
+                Some(last) if from <= last.1 => last.1 = last.1.max(to),
+                _ => spans.push((from, to)),
+            }
+        }
+        spans
+    }
+
+    #[test]
+    fn normalized_ranges_matches_reference_across_shapes() {
+        use super::normalized_ranges;
+        let mut scratch = Vec::new();
+
+        // Empty and 1-range fast paths borrow input directly with zero scratch writes.
+        let empty: [(usize, usize); 0] = [];
+        let out = normalized_ranges(&empty, &mut scratch);
+        assert!(out.is_empty());
+        assert_eq!(scratch.capacity(), 0);
+
+        let single = [(0x1000, 0x2000)];
+        let out = normalized_ranges(&single, &mut scratch);
+        assert_eq!(out, &single[..]);
+        assert_eq!(out.as_ptr(), single.as_ptr());
+        assert_eq!(scratch.capacity(), 0);
+
+        // Already-sorted strictly disjoint ranges borrow input directly.
+        let disjoint = [(0x100, 0x200), (0x201, 0x300), (0x1000, 0x1800)];
+        let out = normalized_ranges(&disjoint, &mut scratch);
+        assert_eq!(out, &disjoint[..]);
+        assert_eq!(out.as_ptr(), disjoint.as_ptr());
+        assert_eq!(scratch.capacity(), 0);
+
+        // Adjacent, overlapping, contained, unsorted, duplicate, and degenerate cases.
+        let cases: &[&[(usize, usize)]] = &[
+            &[(0x100, 0x200), (0x200, 0x300)],
+            &[(0x100, 0x300), (0x200, 0x400)],
+            &[(0x100, 0x500), (0x200, 0x300)],
+            &[(0x500, 0x600), (0x100, 0x250), (0x200, 0x300), (0x300, 0x350), (0x550, 0x580)],
+            &[(0x100, 0x100), (0x100, 0x100)],
+            &[(10, 5), (8, 12)],
+            &[(10, 5), (10, 4)],
+            &[(10, 5), (10, 12)],
+        ];
+        for &case in cases {
+            assert_eq!(normalized_ranges(case, &mut scratch), reference_normalize_ranges(case).as_slice());
+        }
+
+        // Fast path after slow path must still borrow cleanly without leaking stale scratch.
+        let out = normalized_ranges(&disjoint, &mut scratch);
+        assert_eq!(out, &disjoint[..]);
+        assert_eq!(out.as_ptr(), disjoint.as_ptr());
+
+        // Deterministic fuzz across 500 synthetic cases.
+        let mut seed = 0x5eed_cafe_1234_5678u64;
+        let mut next = || {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            (seed >> 32) as usize
+        };
+        let mut input = Vec::new();
+        for _ in 0..500 {
+            input.clear();
+            let n = next() % 16;
+            for _ in 0..n {
+                let a = (next() % 64) * 64;
+                let len = (next() % 12) * 64;
+                input.push((a, a + len));
+            }
+            let expected = reference_normalize_ranges(&input);
+            let actual = normalized_ranges(&input, &mut scratch);
+            assert_eq!(actual, expected.as_slice());
+        }
+    }
+
+    #[test]
+    fn card_batcher_matches_reference_grouping_and_order() {
+        use super::{CARD_BATCH_LINEAR_LIMIT, CARD_RECORD_SCRATCH_CAP, CardBatchKey, CardBatcher};
+
+        let reference = |items: &[(CardBatchKey, usize, u64)]| -> Vec<(CardBatchKey, u64, Vec<usize>)> {
+            let mut groups: Vec<(CardBatchKey, u64, Vec<usize>)> = Vec::new();
+            for &(key, idx, pieces) in items {
+                if let Some((_, p, indices)) = groups.iter_mut().find(|(k, _, _)| *k == key) {
+                    *p += pieces;
+                    indices.push(idx);
+                } else {
+                    groups.push((key, pieces, vec![idx]));
+                }
+            }
+            groups
+        };
+
+        let make_key = |id: u64, mode: u32| CardBatchKey {
+            buf_gpu: 0x1000_0000 + id * 0x10_0000,
+            before_gpu: 0x8000_0000 + id * 0x4_0000,
+            skew: (id % 4) as u32 * 4096,
+            size: (64 << 10) + ((id % 3) as u32) * (64 << 10),
+            mode,
+        };
+
+        let mut batcher = CardBatcher::default();
+        let assert_eq_ref = |batcher: &mut CardBatcher, items: &[(CardBatchKey, usize, u64)]| {
+            batcher.clear();
+            for &(key, idx, pieces) in items {
+                batcher.push(key, idx, pieces);
+            }
+            let actual: Vec<(CardBatchKey, u64, Vec<usize>)> = batcher
+                .groups()
+                .iter()
+                .map(|g| {
+                    let indices: Vec<usize> = batcher.iter_group(g).collect();
+                    assert_eq!(indices.len(), g.count);
+                    (g.key, g.pieces, indices)
+                })
+                .collect();
+            assert_eq!(actual, reference(items));
+        };
+
+        // Empty & single
+        assert_eq_ref(&mut batcher, &[]);
+        assert_eq_ref(&mut batcher, &[(make_key(1, 1), 0, 4)]);
+
+        // Consecutive identical keys
+        let same: Vec<_> = (0..25).map(|i| (make_key(7, 2), i * 2, (i % 5 + 1) as u64)).collect();
+        assert_eq_ref(&mut batcher, &same);
+
+        // Exact boundary around linear -> HashMap transition (1..=12 distinct keys)
+        for distinct in [CARD_BATCH_LINEAR_LIMIT - 1, CARD_BATCH_LINEAR_LIMIT, CARD_BATCH_LINEAR_LIMIT + 1, 12] {
+            let mut items = Vec::new();
+            for round in 0..3 {
+                for k in 0..distinct {
+                    items.push((make_key(k as u64, (k % 2 + 1) as u32), round * distinct + k, (k % 7 + 1) as u64));
+                }
+            }
+            assert_eq_ref(&mut batcher, &items);
+        }
+
+        // Large interleaved workload & all-unique keys reused across cycles
+        let mut seed = 0x1234_5678_9abc_def0u64;
+        let mut next = || {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            (seed >> 32) as usize
+        };
+        for cycle in 0..20 {
+            let mut items = Vec::with_capacity(200);
+            for idx in 0..200 {
+                let k = if cycle % 4 == 0 { idx } else { next() % 64 };
+                let mode = (next() % 2 + 1) as u32;
+                items.push((make_key(k as u64, mode), idx, (next() % 16 + 1) as u64));
+            }
+            assert_eq_ref(&mut batcher, &items);
+        }
+
+        // Outlier capacity spike is released by shrink_if_oversized.
+        batcher.clear();
+        for i in 0..(CARD_RECORD_SCRATCH_CAP + 64) {
+            batcher.push(make_key(i as u64, 1), i, 1);
+        }
+        batcher.clear();
+        batcher.shrink_if_oversized();
+        assert_eq!(batcher.groups.capacity(), 0);
+        assert_eq!(batcher.nodes.capacity(), 0);
+        assert_eq!(batcher.index.capacity(), 0);
+    }
+
+    #[test]
+    #[ignore = "synthetic release microbenchmark"]
+    fn bench_card_record_bookkeeping_before_vs_after() {
+        use super::{CardBatchKey, CardBatcher, normalized_ranges};
+        use std::hint::black_box;
+        use std::time::Instant;
+
+        // Synthetic workload: 30 submissions/frame x 100 frames = 3000 submissions.
+        // Per submission: 150 declared copies (80% 1-range, 15% 2-4 sorted-disjoint,
+        // 5% unsorted/overlapping) + 200 compare items across 64 distinct keys.
+        const SUBS_PER_FRAME: usize = 30;
+        const FRAMES: usize = 100;
+        const TOTAL_SUBS: usize = SUBS_PER_FRAME * FRAMES;
+
+        let mut seed = 0x9e37_79b9_7f4a_7c15u64;
+        let mut next = || {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            (seed >> 32) as usize
+        };
+
+        let declared_ranges: Vec<Vec<(usize, usize)>> = (0..150)
+            .map(|i| match i % 20 {
+                0 => vec![(0x4000, 0x5000), (0x1000, 0x2800), (0x2000, 0x3000), (0x4800, 0x5800)],
+                1..=3 => vec![(0x1000, 0x2000), (0x4000, 0x5000), (0x8000, 0x9000)],
+                _ => vec![(0x10000 + i * 0x1000, 0x10800 + i * 0x1000)],
+            })
+            .collect();
+
+        let batch_items: Vec<(CardBatchKey, usize, u64)> = (0..200)
+            .map(|idx| {
+                let id = if idx % 3 == 0 { (idx / 3) % 64 } else { next() % 64 } as u64;
+                let key = CardBatchKey {
+                    buf_gpu: 0x1000_0000 + id * 0x10_0000,
+                    before_gpu: 0x8000_0000 + id * 0x4_0000,
+                    skew: (id % 4) as u32 * 4096,
+                    size: 64 << 10,
+                    mode: (id % 2 + 1) as u32,
+                };
+                (key, idx, (idx % 8 + 1) as u64)
+            })
+            .collect();
+
+        // Warmup + BEFORE (reference allocation-heavy + O(N^2) linear group search)
+        let mut before_sum = 0u64;
+        let t0 = Instant::now();
+        for _ in 0..TOTAL_SUBS {
+            let mut range_acc = 0u64;
+            for ranges in &declared_ranges {
+                let mut sorted = ranges.clone();
+                sorted.sort_unstable();
+                let mut spans: Vec<(usize, usize)> = Vec::new();
+                for (from, to) in sorted {
+                    match spans.last_mut() {
+                        Some(last) if from <= last.1 => last.1 = last.1.max(to),
+                        _ => spans.push((from, to)),
+                    }
+                }
+                for (from, to) in spans {
+                    range_acc = range_acc.wrapping_add((from ^ to) as u64);
+                }
+            }
+            let mut groups: Vec<(CardBatchKey, u64, Vec<usize>)> = Vec::new();
+            for &(key, idx, pieces) in &batch_items {
+                if let Some((_, p, indices)) = groups.iter_mut().find(|(k, _, _)| *k == key) {
+                    *p += pieces;
+                    indices.push(idx);
+                } else {
+                    groups.push((key, pieces, vec![idx]));
+                }
+            }
+            let mut batch_acc = 0u64;
+            for (g_idx, (key, pieces, indices)) in groups.into_iter().enumerate() {
+                batch_acc = batch_acc.wrapping_add(pieces ^ key.buf_gpu ^ (g_idx as u64));
+                for idx in indices {
+                    batch_acc = batch_acc.wrapping_add(idx as u64);
+                }
+            }
+            before_sum = before_sum.wrapping_add(black_box(range_acc ^ batch_acc));
+        }
+        let before_ns = t0.elapsed().as_nanos() as f64;
+
+        // AFTER (zero-alloc fast path + in-place scratch + O(N) flat CardBatcher)
+        let mut range_scratch = Vec::new();
+        let mut batcher = CardBatcher::default();
+        let mut after_sum = 0u64;
+        let t1 = Instant::now();
+        for _ in 0..TOTAL_SUBS {
+            let mut range_acc = 0u64;
+            for ranges in &declared_ranges {
+                for &(from, to) in normalized_ranges(ranges, &mut range_scratch) {
+                    range_acc = range_acc.wrapping_add((from ^ to) as u64);
+                }
+            }
+            batcher.clear();
+            for &(key, idx, pieces) in &batch_items {
+                batcher.push(key, idx, pieces);
+            }
+            let mut batch_acc = 0u64;
+            for (g_idx, group) in batcher.groups().iter().enumerate() {
+                batch_acc = batch_acc.wrapping_add(group.pieces ^ group.key.buf_gpu ^ (g_idx as u64));
+                for idx in batcher.iter_group(group) {
+                    batch_acc = batch_acc.wrapping_add(idx as u64);
+                }
+            }
+            after_sum = after_sum.wrapping_add(black_box(range_acc ^ batch_acc));
+        }
+        let after_ns = t1.elapsed().as_nanos() as f64;
+
+        assert_eq!(before_sum, after_sum);
+        let before_sub_us = before_ns / TOTAL_SUBS as f64 / 1000.0;
+        let after_sub_us = after_ns / TOTAL_SUBS as f64 / 1000.0;
+        println!(
+            "card_record bookkeeping (150 declared + 200 compare items, 30 subs/frame): \
+             before={before_sub_us:.2} us/sub ({:.1} us/frame), after={after_sub_us:.2} us/sub ({:.1} us/frame), \
+             speedup={:.2}x",
+            before_sub_us * SUBS_PER_FRAME as f64,
+            after_sub_us * SUBS_PER_FRAME as f64,
+            before_ns / after_ns,
+        );
+    }
+
+    #[test]
+    fn deferred_title_written_range_keeps_disjoint_entries() {
+        let mut d = super::Deferred::default();
+        d.refreshed.insert((1, 0x1000, 0x100));
+        d.refreshed.insert((1, 0x1080, 0x100)); // overlaps [0x1100, 0x1200)
+        d.refreshed.insert((2, 0x1200, 0x100)); // adjacent after
+        d.refreshed.insert((2, 0x3000, 0x100)); // disjoint
+
+        d.gpu_written.insert((1, 0x10f0, 0x20)); // overlaps
+        d.gpu_written.insert((1, 0x1200, 0x40)); // disjoint
+
+        d.filled.insert((0x1100, 0x40), 10); // overlaps
+        d.filled.insert((0x4000, 0x40), 20); // disjoint
+
+        d.title_written_range(0x1100, 0x100);
+
+        assert!(d.refreshed.contains(&(1, 0x1000, 0x100)));
+        assert!(!d.refreshed.contains(&(1, 0x1080, 0x100)));
+        assert!(d.refreshed.contains(&(2, 0x1200, 0x100)));
+        assert!(d.refreshed.contains(&(2, 0x3000, 0x100)));
+
+        assert!(!d.gpu_written.contains(&(1, 0x10f0, 0x20)));
+        assert!(d.gpu_written.contains(&(1, 0x1200, 0x40)));
+
+        assert!(!d.filled.contains_key(&(0x1100, 0x40)));
+        assert_eq!(d.filled.get(&(0x4000, 0x40)), Some(&20));
+    }
+
+    #[test]
+    fn batch_range_writes_preserve_disjoint_ahead_and_flush_overlapping_work() {
+        let mut batch = Batch::default();
+        let mut src1 = [0xaa_u8; 256];
+        let mut dst1 = [0u8; 256];
+        let mut src2 = [0xbb_u8; 256];
+        let mut dst2 = [0u8; 256];
+
+        batch.fills.push((dst1.as_mut_ptr() as usize, src1.as_mut_ptr() as usize, 128));
+        batch.fills.push((dst2.as_mut_ptr() as usize, src2.as_mut_ptr() as usize, 128));
+
+        // Write overlapping only `src1` (adjacent after `src1` must not touch if disjoint).
+        batch.title_written_range(src1.as_mut_ptr() as usize + 64, 64);
+        assert_eq!(batch.fills.len(), 1);
+        assert_eq!(batch.fills[0].0, dst2.as_mut_ptr() as usize);
+        assert!(dst1[..128].iter().all(|&b| b == 0xaa));
+        assert!(dst2[..128].iter().all(|&b| b == 0));
+
+        // Also test Shadow-backed `ahead`, `refreshes`, and `title_writes` when a host GPU is available.
+        use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc};
+        const LEN: usize = 128 << 10;
+        // SAFETY: private committed test pages for registered Shadows.
+        let base = unsafe { VirtualAlloc(std::ptr::null(), LEN, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) } as usize;
+        assert_ne!(base, 0);
+        let (addr1, addr2) = (base, base + (64 << 10));
+        crate::shadow::register(addr1, addr1 as u64, 4096);
+        crate::shadow::register(addr2, addr2 as u64, 4096);
+        let (Some(s1), Some(s2)) = (crate::shadow::find(addr1 as u64, 64), crate::shadow::find(addr2 as u64, 64)) else {
+            return;
+        };
+
+        let (k1, k2) = (Arc::as_ptr(&s1) as usize, Arc::as_ptr(&s2) as usize);
+        batch.ahead.insert(k1, (addr1, addr1 + 4096));
+        batch.ahead.insert(k2, (addr2, addr2 + 4096));
+
+        // Put both shadows directly in `refreshes`/`index` (simulating post-ahead queues)
+        // and write only to `[addr1, addr1 + 64)`.
+        batch.refreshes.push((s1.clone(), addr1, addr1 + 128));
+        batch.index.insert(k1, 0);
+        batch.refreshes.push((s2.clone(), addr2, addr2 + 128));
+        batch.index.insert(k2, 1);
+
+        batch.title_written_range(addr1, 64);
+
+        // Only `s1`'s overlapping pending refresh was flushed; `s2` stayed indexed at 0.
+        assert_eq!(batch.refreshes.len(), 1);
+        assert_eq!(Arc::as_ptr(&batch.refreshes[0].0) as usize, k2);
+        assert_eq!(batch.index.get(&k1), None);
+        assert_eq!(batch.index.get(&k2), Some(&0));
+
+        // Disjoint `s2` still short-circuits via `ahead`, while overlapping `[addr1, addr1 + 64)`
+        // on `s1` is not skipped by `ahead` and queues a refresh; a disjoint subrange on `s1` still skips.
+        batch.refreshes.clear();
+        batch.index.clear();
+        batch.add(&s2, addr2, 256);
+        assert!(batch.refreshes.is_empty(), "disjoint shadow s2 should stay ahead-covered");
+        batch.add(&s1, addr1 + 512, 64);
+        assert!(batch.refreshes.is_empty(), "disjoint slice of s1 should stay ahead-covered");
+        batch.add(&s1, addr1, 32);
+        assert_eq!(batch.refreshes.len(), 1, "written slice of s1 must re-queue refresh");
+    }
+
+    /// Compares `title_written()` (wiping `ahead` and re-queuing all subsequent
+    /// `Batch::add` calls) vs `title_written_range()` across 300 submissions with
+    /// 4,000 `ahead` spans and 34 copy writes per frame.
+    /// Run with `cargo test --release -p victory-gpu --lib batch_range_writes_before_vs_after -- --ignored --nocapture --test-threads=1`.
+    #[test]
+    #[ignore = "benchmark"]
+    fn batch_range_writes_before_vs_after() {
+        use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc};
+        const N_SHADOWS: usize = 1500;
+        const ADDS_PER_SUBMIT: usize = 150;
+        const WRITES_PER_FRAME: usize = 34;
+        const SUBMISSIONS: usize = 300;
+        const STRIDE: usize = 4096;
+        let base = unsafe { VirtualAlloc(std::ptr::null(), N_SHADOWS * STRIDE, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) } as usize;
+        assert_ne!(base, 0);
+        let mut shadows = Vec::with_capacity(N_SHADOWS);
+        for i in 0..N_SHADOWS {
+            let addr = base + i * STRIDE;
+            crate::shadow::register(addr, addr as u64, STRIDE as u64);
+            let Some(s) = crate::shadow::find(addr as u64, 64) else {
+                println!("no host GPU, skipping batch_range_writes_before_vs_after");
+                return;
+            };
+            shadows.push((s, addr));
+        }
+
+        let run = |range_scoped: bool| {
+            let mut batch = Batch::default();
+            for (s, addr) in &shadows {
+                batch.ahead.insert(Arc::as_ptr(s) as usize, (*addr, *addr + STRIDE));
+            }
+            let started = std::time::Instant::now();
+            let mut queued_total = 0usize;
+            for sub in 0..SUBMISSIONS {
+                for w in 0..(WRITES_PER_FRAME / 3).max(1) {
+                    let target = shadows[(sub * 13 + w * 7) % N_SHADOWS].1;
+                    if range_scoped {
+                        batch.title_written_range(target, 64);
+                    } else {
+                        batch.title_written();
+                    }
+                    for k in 0..ADDS_PER_SUBMIT {
+                        let (ref s, addr) = shadows[(sub * 29 + k) % N_SHADOWS];
+                        batch.add(s, addr + 128, 256);
+                    }
+                    queued_total += batch.refreshes.len();
+                }
+                batch.flush();
+            }
+            (started.elapsed(), queued_total)
+        };
+
+        let _ = run(true);
+        let (before, q_before) = run(false);
+        let (after, q_after) = run(true);
+        println!(
+            "batch range writes ({SUBMISSIONS} submits, {N_SHADOWS} ahead spans, {ADDS_PER_SUBMIT} adds/sub): \
+             before {before:?} ({q_before} re-queued) vs after {after:?} ({q_after} re-queued, {:.1}x)",
+            before.as_secs_f64() / after.as_secs_f64()
+        );
     }
 }
 

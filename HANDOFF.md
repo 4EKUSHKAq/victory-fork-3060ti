@@ -2910,7 +2910,8 @@ grids whole, +22/−3). `foxhound #83` (backoff хэш-обхода тексту
 - **foxhound** (1 253★, GPL-3.0, push 08:02Z): `VICTORY_CARD_BATCH` — «card compare/rehash spans batched into one
   dispatch», **on by default**; бьёт ровно наши 271 hash-проход / 394 compare-прохода за кадр и 12,4 мс
   «copies in the card's memory». Плюс max/min/med3 в точных host-формах (`VICTORY_HOST_FLOAT`), GPU particle
-  emitters переводятся (широкие), лаунчер v0.8.2 (нам не нужен).
+  emitters переводятся (широкие), лаунчер v0.8.2 (нам не нужен). **Уточнение §58.12: это уже в нашей базе
+  и включено по умолчанию — порт не нужен, пункт снят.**
 - **sixmoon** (`srmooon/sixmoon`, 19★, GPL-3.0, не форк, push 13:30Z), за сутки: water tiles' loops on NVIDIA +
   12 приблизительных шейдеров точными; particle emitters и projected decal trails на 32-lane; underwater
   volumetrics и hair shadow masks на 32-lane; RT node tests; native/full RT; диагностика `SIXMOON_PIX=1`,
@@ -2922,5 +2923,35 @@ grids whole, +22/−3). `foxhound #83` (backoff хэш-обхода тексту
 - HEAD `27b90fca` (порт `#3753`), в `myfork` пока `33756a68` — **запушить**. Тесты/чек зелёные, дерево чистое.
 - `target\release\victory.exe` — 16 032 768 Б (30.11 23:50), собран после порта.
 - Наш профиль, сейвы и F1 не тронуты экспериментом: F1 — 797 Б (13:11:33), сейвов **15**, `crashes.log` не менялся.
-- Дальше: (1) push; (2) порт `VICTORY_CARD_BATCH` из foxhound с A/B на copies/compare-проходах; (3) шейдерный раунд
-  sixmoon (вода/частицы/32-lane) с плановой пересборкой кэша; (4) перемер `#3753` на v65 без клавиш.
+- Дальше: (1) push — сделано; (2) ~~порт `VICTORY_CARD_BATCH`~~ — **снято, уже в базе (§58.12)**;
+  (3) шейдерный раунд sixmoon (вода/частицы/32-lane) с плановой пересборкой кэша; (4) перемер `#3753` на v65
+  без клавиш; (5) CPU-кандидаты из радара: `#3760` (GUARDS-ожидание 18,5→2,8 мс/кадр), `#3818` (копии помнят
+  взятые диапазоны), `#3838` (copy-back только для CPU-читаемых классов), `#3850` (`VICTORY_MAP_ONCE`).
+
+### 58.12. «Порт `VICTORY_CARD_BATCH`»: переносить нечего, механизм уже в базе с R22
+
+- Перед правками прогнал `git log -S VICTORY_CARD_BATCH` по дереву — нашёлся коммит **`2071bff1`**
+  (28.11 23:12, Ethan Anderson `<ethan@hellofans.ai>`): «Host: batch multi-span card rehash/compare passes
+  (CARD_COMPARE_BATCH) and bitset piece joins». Пришёл к нам merge-коммитом `03993aa1` (`nvidia/main 63b902f`,
+  57 коммитов после `df2daaf`); в `.05`-merge `231a819f` его нет (`git merge-base --is-ancestor` → 1).
+  То есть это **апстрим-код, а не наша работа**, и он в дереве с Раунда 22.
+- Дефолт: `card_batch()` (`crates/victory-gpu/src/host.rs:3623`) включает батчинг, если `VICTORY_CARD_BATCH`
+  не равен `0` — т.е. **on by default**, как и написано в их лаунчере.
+- Родственные тумблеры того же семейства уже в базовом профиле `play.rs`
+  (`apps/victory/src/play.rs:59–64`): `VICTORY_RELAY=2`, `RELAY_COPY=1`, `WIDE_BACK=1`,
+  **`CARD_REHASH_RUNS=1`**, `JOIN_COPIES=1`, `CARD_STEPS=2`; замерочный `run-road.ps1:173–175` называет их же.
+  Значит **и интерактив (`victory play`), и все замеры R22–R33 шли с включённым батчингом** — «до/после»
+  в рамках одного шага здесь физически нет.
+- Лог-подтверждение (армы R33 `A1`/`B2`, 30.11, 18:58 и 19:08):
+  `our passes over copies in the card's memory per frame: 51–85 hash passes over 430–590 pieces after ranges
+  were sent up (VICTORY_CARD_REHASH_RUNS=1 joins them: now on), 386–401 compare passes`. Сам код описывает
+  состояние без этого флага как «Run 102 sent up 514 ranges a frame: 514 such passes» — у нас уже ~60,
+  т.е. схлопывание проходов работает, и цифры 271/394 из §58.10 — это уже **после** батчинга.
+- Почему радар ошибся: в foxhound HEAD `7281175` лежит тот же самый `CARD_COMPARE_BATCH` / `card_batch()` /
+  `rehash_runs()` с **идентичными комментариями** (foxhound форкнут после этого коммита). Их «новое» —
+  дефолты лаунчера v0.8.2 (`play-foxhound.ps1:41`, `Launcher.cs`), которые у нас уже стоят в `play.rs`.
+  Порт не нужен, A/B на перенос не делался и не имеет смысла.
+- Проверка отсутствующих кандидатов из того же радара (grep по `crates/victory-gpu`, `apps/victory`):
+  `VICTORY_WATCH_UNLOCKED_PROTECT` (#3760), `VICTORY_MAP_ONCE` (#3850), `VICTORY_FRAME_PACE` (#3851),
+  `VICTORY_PIPELINE_WAIT_ONCE_MS` (#3819), `VICTORY_RESIDENCY_PRIORITY` (#3804), `VICTORY_CARD_CPU_FILE` (#3824)
+  — все **ABSENT**, т.е. это реальные кандидаты на перенос; наше `GPU_RO_SKIP`/`WC_NO_BACK` — в дереве.

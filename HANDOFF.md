@@ -2955,3 +2955,36 @@ grids whole, +22/−3). `foxhound #83` (backoff хэш-обхода тексту
   `VICTORY_WATCH_UNLOCKED_PROTECT` (#3760), `VICTORY_MAP_ONCE` (#3850), `VICTORY_FRAME_PACE` (#3851),
   `VICTORY_PIPELINE_WAIT_ONCE_MS` (#3819), `VICTORY_RESIDENCY_PRIORITY` (#3804), `VICTORY_CARD_CPU_FILE` (#3824)
   — все **ABSENT**, т.е. это реальные кандидаты на перенос; наше `GPU_RO_SKIP`/`WC_NO_BACK` — в дереве.
+
+### 58.13. Whiplash как источник фиксов: проверено, переносить нечего (01.12)
+
+- Дерево Whiplash — снапшот их ветки `dev` (`5d5cc96` по их же `docs/findings.md`), т.е. **параллельный
+  форк от 23–25.11**, а не продолжение нашего дерева. Нашего апстрима 28–30.11 в нём нет:
+  `VICTORY_CARD_BATCH` (28.11, `2071bff1`), `VICTORY_HOST_FLOAT` (foxhound, 29.11),
+  `VICTORY_LANDED_FAST` (#3753, 30.11), `VICTORY_WATCH_UNLOCKED_PROTECT` (#3760), `VICTORY_MAP_ONCE` (#3850),
+  `VICTORY_FRAME_PACE` (#3851) — все **ABSENT** (grep по их `crates/`/`apps/`). Так что по общим путям
+  они **позади** нашей базы, а не впереди.
+- Сверка с нашей базой `41adb551` по хэшам: из 370 их файлов **56 совпадают, 212 отличаются, 102 есть только
+  у них**, при этом 161 наш файл отсутствует у них. Т.е. это не «апстрим + фиксы», а разошедшаяся линия;
+  их `host.rs` 15 227 строк против наших 18 374.
+- Их уникальная работа — архитектурная и точечно не переносится: свой staging для карточных копий
+  (`VICTORY_CARD_PLAIN_STAGING`; у нас `send::own()`/`VICTORY_SEND_OWN` уже **вкл. по умолчанию**,
+  `send.rs:27`), очередь `FastCopy` с классами памяти и GPU-resident ownership (`gpu_owned.rs`,
+  `VICTORY_PRIORITY_READBACK`, у нас `FastCopy`/`gpu_owned` — ABSENT), «lean guards» (`watch/lean.rs`),
+  memo таблиц (`VICTORY_TABLE_MEMO`, по умолчанию off). Всё завязано на их переписанные подсистемы.
+- Два кандидата, что выглядели переносимыми, проверены и **не нужны**: (а) `pipeline/static_samplers.rs`
+  (590 строк, детерминированные static-sampler слоты ради кэша NVIDIA-драйвера) — у нас уже есть своя
+  `pipeline/samplers.rs` (349 строк, та же проблема и решение, документировано по замерам на 4070 SUPER);
+  (б) `precompiled.rs` (331 строка, PSO из контейнеров заголовка для методов `0x1c8`/`0x218`) — этого пути
+  в наших прогонах нет: в логах R33 `0x1c8`/`0x218` — **0 вхождений**, title их не вызывает.
+- Полезное у них — только документация. `docs/findings.md` (RX 7900 XTX, 23–25.11): раскладка кадра
+  (preparing 48 мс из 55: refreshes 10, шаги на карте 7, descriptor records 6, write watch 5, карточные копии 4)
+  и классы багов (морская плоскость/лодки — у нас уже есть texture read-back; потерянная запись «view mapped
+  between our look at its guards and our lock»; indirect cut на 65 535 групп). `docs/windows-memory.md` —
+  отчёт **на той же 8-ГБ RTX 3060 Ti + 32 ГБ RAM**: Series S падал по system commit (лимит 32,7 ГБ, page file
+  выключен, пик 32,6 при 7,6 ГБ свободной RAM); после авто-paging (2 ГБ, лимит 34,7) прошёл в катсцену;
+  видимая 3D — только `THIN=0` + `JOIN_PARTS=1` + резерв целей 1,5 ГБ.
+- Нашу машину по этому чек-листу проверил: page file управляется системой, лимит commit **49,9 ГБ**, наши
+  прогоны коммитят **24,4–24,9 ГБ** (половина) — этот отказ не наш, повторять их сценарий не нужно.
+- Итог: из Whiplash портировать нечего; их же замер на нашей карте (3,3–5 fps) согласуется с тем, что ветка
+  dev под 16+ ГБ Ada. Следующим шагом остаётся `#3760` — он новее и точнее по цели (GUARDS/refresh).

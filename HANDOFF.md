@@ -2712,7 +2712,141 @@ F1-файл и 15 сейвов `v54` не тронуты.
 - Отгрузка: коммиты `231a819f` (merge), `f794d66e` (#3602), `d232275b` (revert), + docs; ветка
   `nvidia-3060ti` запушена в `myfork`; игра запускается последней через `C:\GTA6_Port\launch-game.ps1`.
 
+### 57.8. Живая сессия пользователя (12:40–13:18, 2 266 с) — наблюдения для R33
+
+Игра запускалась через `C:\GTA6_Port\launch-game.ps1` без таймаута; пользователь играл сам
+(пролог, магазин), менял F1-настройки и 4 раза перезапускал игру через «SAVE AND RESTART NOW»
+(37 скриншотов в `C:\GTA6_Port\play-manual\`). F1-файл пользователя не перезаписывался.
+
+- **Series X, DLSS quality (сцена 1706×960), у прилавка:** 15–17 fps / 60–64 мс, **GPU-bound**
+  (советник: «GPU fully busy, 55 of every 64 ms»), preparing 41–43 мс (copies ~20 мс / 51 МБ,
+  textures 13 МБ), copy-back 12 мс, **VRAM 7 650–7 672 из 8 192 (93–94 %)**, 3,8 ГБ текстурных
+  копий ещё не на карте, 18–20 тыс. текстур в ожидании.
+- **Вращение камерой в магазине:** провал до **3–13 fps**, кадры **78–320 мс** (панель: LONGEST 387),
+  draws 1 600 → **6 500** за кадр, `on the GPU` **68–271 мс**, GPU util 93–100 %, VRAM до 7 682 МБ,
+  preparing 20–50 мс (copies 60–91 МБ), copy-back 13–26 мс. Это интерьерный GPU/VRAM-провал,
+  не CPU.
+- **Series S + DLSS balanced (сцена 1113×626, выход 1920×1080):** 11–17 fps / 68–91 мс,
+  **VRAM 5,1 ГБ (−2,5 ГБ)**, draws ~1 640–2 100, но лимитер переехал в **CPU**: советник
+  «LIMIT: YOUR CPU (THE GPU WAITS 39 OF EVERY 73 MS) … LOWER GRAPHICS WILL NOT HELP»;
+  215–279 draws skipped, из них 215 — «their shaders cannot be converted yet» (известное
+  ограничение трансляции, не настройка).
+- **RT подтверждён логом:** `697 indirect (697 of all these left out on purpose: ray-tracing
+  passes without the structure builder)` — RT-проходы титула слой намеренно пропускает;
+  F1 `RAY TRACING` пуст (=OFF), отдельного тумблера не требуется.
+- **Frame generation:** пользователь пробовал FRAME GENERATION 2X + FSR 3, но FG включается
+  только со «SAVE AND RESTART» (панель: «RESTART REQUIRED TO ENABLE FRAME GENERATION: THIS RUN
+  STARTED WITHOUT IT»), а на RTX 30 DLSS-G отключается сам («Disabling DLSS-G since it is not
+  supported on current hardware»); в итоге в F1 снова FRAMEGEN=0. На 8 ГБ — остаётся NO-GO
+  (AGENTS п.10); при Series S и 5,1 ГБ технически запас есть, но только с A/B и согласием.
+- **Выход:** корректный по `CloseMainWindow` (не kill): `title suspended; ending the title`,
+  библиотека пайплайнов сохранена (`bytes=388 556 964`), 0 failed pipeline. Сейвы live — 15 файлов,
+  **12 изменены против бэкапа R32** (прогресс пользователя сохранён, откат НЕ делался);
+  `crashes.log` не тронут (29.11 03:03); зависших `victory` нет; F1-файл 797 Б (13:11:33) не тронут.
+- **Для R33:** добавить отдельную точку замера «магазин/прилавок» (Series X → GPU/VRAM-провал,
+  Series S → CPU-упор) и разбирать CPU-submit путь; `copy-back` и ожидание текстур — кандидаты.
 
 
 
 
+
+
+
+## §58. Раунд 33 (30.11.2026): Step 0 — разведка (Fluxer read-only, радар 80/20, апстрим), проверка двух находок по коду; боевая часть ещё не начата
+
+### 58.1. Состояние на входе (сверено на диске 14:52–15:07)
+
+- Ветка `nvidia-3060ti` @ **`e75fb7b7`**, рабочее дерево чисто, синхронна `myfork` (0/0).
+- `nvidia/main` после `git fetch` (14:52) = **`41adb551`**, т.е. **новых коммитов базы нет**; наш merge
+  `231a819f` и есть их HEAD. Все 26 коммитов `.05` уже в дереве, `crates/victory-shader` с тех пор не менялся.
+- `target\release\victory.exe` = **`2AA933BE`**, 16 055 808 Б (R32 финал). F1 — 797 Б, mtime 30.11 13:11:33,
+  не перезаписывался (хэш на диске `454497EA…`; в §57.7 записан `4745E7B0…` — размер и mtime совпадают
+  с сессией пользователя, т.е. сам файл не менялся, расхождение относится к записи хэша, не к файлу).
+- Сейвы live — 5 слотов (`0009000000000001/00000…`). Зависших `victory`/`game_scarlett` нет.
+- `audit\` живёт **вне репозитория** (`C:\GTA6_Port\audit\`); артефакты R32 на месте
+  (`exe\victory-r31-7B77D020.exe`, `victory-r32-1C4E9B03.exe`, `victory-r32-final-2AA933BE.exe`).
+
+### 58.2. Fluxer `agents-corpus` — дельта (строго read-only)
+
+Отчёт: **`audit\round33\fluxer-delta-r33.md`**. Коллектор запускал пользователь в своём браузере
+(консоль DevTools блокирует вставку self-XSS-защитой → путь через **Snippets**); я подготовил
+`audit\round33\collect-r33.js` — копию `run-collect.js` с уже вписанным чекпойнтом
+(`--show-checkpoint --threads`, Python из бандла DSH: системного `python` в PATH нет).
+
+- Снимок: `last_sync 2026-11-30T10:06:14Z`, **566 сообщений (+10)**, вложений **255 (+6)**, постов 18,
+  `newest_id` не двигался. `index.tsv`/`claims.tsv` пересобраны; 4 вложения не скачались
+  (`WinError 10054/10060`), одно (`uniform-core-priority-report.md`, 11 650 Б) докачано вручную `curl`
+  в `audit\round33\fluxer\`.
+- Дельта: `[AMD] Memory +4`, `[AMD] Performance +1`, `[Nvidia] Bugs & Crashes +1`, `[Nvidia] Memory +1`, `WORKING ON +3`.
+- **К нашему профилю — 2 из 10, и оба без готового переноса:**
+  1. **Eazyves** (29.11 22:41Z, `[AMD] Perf`): `cores.rs::ask()` на CPU с одним типом ядер не поднимает
+     приоритеты хелперов; патч `VICTORY_UNIFORM_PRIORITY` дал 46,5 → 45,0 мс и «карта простаивает»
+     9,4–9,9 → 5,1–5,6 мс (5800X3D, RT off, 13 прогонов). **Проверено по нашему коду: фикс уже есть
+     другим механизмом** — `ask()` сначала ставит `helper_priority()`, а `Priority::new()`/`keep()`
+     (default `VICTORY_HELPER_PRIORITY` = on → `ABOVE_NORMAL`) зовётся в каждом хелпере сразу после
+     `keep_on_fast_cores`: `descriptor.rs:471/473`, `host.rs:4884/5904/6260`, `land.rs:246/258`,
+     `shadow.rs:2469/2470`, `watch.rs:1141/1143`, `aside.rs:70/72`, `card_steps.rs:1697`. Ранний выход
+     `if fast.is_empty()` (`cores.rs:523`) отключает только CPU-set-привязку. Комментарий нашего же
+     файла (542–550) описывает замер ровно на **i5-12400F 6C/12T**: 8,6/9,6 fps. → **не портируем.**
+  2. **ByzantineTahr** (08:40Z, `[AMD] Memory`): утечка ~11 ГБ/50 мин из-за **незанулённых padding-слов
+     в описаниях view** (один view хранится дважды); фикс `VICTORY_VIEW_TIDY` = `f6e599b` из
+     `edckis/VIopus` (вне нашего списка мониторинга, не проверен). В нашем дереве `VIEW_TIDY`/`view_tidy`
+     **отсутствует** (grep 0). Вывод: не слепой порт, а **свой аудит** `descriptor/host.rs::View::key()`
+     — входят ли padding-слова в ключ (кандидат R33/R34).
+- Остальное: `dseq` (перепись CPU-visible буферов на RTX 4080, окна тайтла 3 297 МиБ + RT-арены
+  932–1 488 МиБ; у нас **RT off** → нерелевантно, это CPU-commit, не VRAM), `deadkid14` (Linux/Proton,
+  Windows не затронут), `Schism ×2` (AMD RT), `ByzantineTahr` (см. выше). Новых claim'ов под
+  6C/12T/8 ГБ/preparing **нет**; 11 открытых/просроченных — все чужие.
+
+### 58.3. Радар PR (80/20, read-only субагенты)
+
+Отчёты: **`audit\round33\radar-nvidia-prs.md`** (48 КБ, полная таблица 100 PR + второй эшелон 12) и
+**`audit\round33\radar-rest.md`** (124 строки). Апстрим `nvidia/main` не двигался; у `trustno1-coder`
+в окне 29–30.11 обновлено ~300 открытых PR, разобраны 100 свежих.
+
+Топ по нашему профилю (claim автора, не факт):
+
+| PR | что | +/− | зачем нам |
+|---|---|---|---|
+| **#3753** | lock-free битмап лэндингов (shadow) | +136/−1 | take_landed 17,45 → 1,79 МБ/кадр (−90 %), по умолчанию; выключатель для A/B |
+| **#3838** | copy-back только для читаемых CPU-классов (opt-in) | +457/−4 | 31,3 → 28,9 мс (5090); единственный структурный срез нашей регрессии copy-back |
+| **#3858** | свип шагами (окно+бюджет, эвикция с отдыхом) | +865/−76 | кадры >100 мс 25 → 0–2/прогон; на NVIDIA/8 ГБ не тестирован |
+| **#3848** | эвикция считает занятость как очередь | +51/−5 | 4060 Ti 8 ГБ: ложное «нет места» 5 365 vs 5 272 МБ |
+| **#3760** | VirtualProtect вне GUARDS-мьютекса | +739/−19 | ожидание 18,51 → ~2,8 мс/кадр (риск) |
+| **#3726** | `SEND_OWN_COPIED` (opt-in) | +415/−11 | 3080: preparing 35,1 → 32,9 мс |
+| **#3705** | sift refresh через scoped pool | +121/−54 | 6 ядер: 68,3 → 58,9 мс (−14 %) |
+| **#3756** | WRITTEN_EPOCHS на journal | +391/−67 | journal_mut 6,70 → 1,21 мс/кадр (риск) |
+| **#3851** | frame pacing `FRAME_PACE=auto` | +993/−63 | ровнее кадры (7900 XTX) |
+
+Marvisak: **#3875** (bound target views keep host copy, +89/−4), **#3848** (retire regenerable memory
+under pressure), **#3870** (dynamic slots 2^18), **#3877** (4444-RT → BGRA8), **#3871** (indirect mesh
+grids whole, +22/−3). `foxhound #83` (backoff хэш-обхода текстур, ~32 текстуры/30 МБ в кадр впустую),
+`fxceless #1532` (лимит спекулятивных пустых texture-heap при headroom ≤2,5 ГиБ), `fxceless #1466`
+(страница, которую пишут каждый кадр, не возвращалась). Уже в базе: #3853, #3860, #3863 — не дублировать.
+**Шейдерные (пересборка кэша, отдельный раунд):** #3871 (claim 4–5 → 24,4 fps, сильнейший в окне),
+#3852, #3864, #3822, #3874, #3862, #3827, #3840, #3863, #3499.
+
+**Бесплатно, без сборки (env-переключатели уже в коде):** `VICTORY_COMPILE_MEMORY=0` (admission
+включён по умолчанию — проверено: `compilemem.rs:69`, `is_none_or(|v| v != "0")`),
+`VICTORY_SUBMIT_SPLIT=1`, `VICTORY_TABLE_SAME=1`, `VICTORY_LIST_PRIORITY=1` (см. 58.2 п.1: у нас
+списки по умолчанию остаются «normal», у Eazyves списки выше нормы дали ещё −1,4 мс).
+
+### 58.4. План боевой части R33 (по убыванию ожидания; один шаг = один коммит + A/B)
+
+1. **env-A/B без сборки:** `LIST_PRIORITY=1`, `COMPILE_MEMORY=0`, `SUBMIT_SPLIT=1`, `TABLE_SAME=1` —
+   4 пары по 200 с на фиксированной сцене (§18), один бинарь `2AA933BE`, окно `world + 90…205 с`.
+2. **#3753** — лэндинги; мерить copy-back мс (база 25,5), preparing (71,7), µs/draw в корзине draws,
+   кадры >100 мс. Ожидание: copy-back −3…−8 мс.
+3. **#3858** — свип шагами; мерить число кадров >100 мс (база 24/65), p99, worst frame и **VRAM пик**.
+4. **#3838** — copy-back по классам; opt-in, мерить copy-back + VRAM пик + артефакты (`VICTORY_UNIFIED_STATS=1`).
+5. **#3848** — эвикция/8 ГБ; мерить ложные «нет места» и VRAM.
+6. **Аудит view-ключей** (класс `VIEW_TIDY`): свой read-only разбор `View::key()` — входят ли padding-слова.
+7. **Отложено до отдельного раунда:** шейдерные PR (#3871/#3852/#3864/#3822…) с плановой пересборкой
+   кэша; #3631 целиком; #3865 (deserialize pipelines). `#3602` повторно не берём (откачен в R32).
+
+### 58.5. Артефакты Step 0
+
+`audit\round33\`: `fluxer-delta-r33.md`, `radar-nvidia-prs.md`, `radar-rest.md`, `collect-r33.js`
+(12 638 Б), `collect\whiplash-…-1004.json` (338 167 Б), `fluxer\uniform-core-priority-report.md`
+(11 650 Б), `prs.json` / `compact.tsv` / `extra.xml` / `pr-marvisak-*.json` (сырьё субагентов).
+Стор Fluxer: `state.json` (`last_sync 10:06:14Z`), `index.tsv` / `claims.tsv` / `attachments.tsv` пересобраны.

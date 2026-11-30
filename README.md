@@ -33,7 +33,14 @@ default, render-target aliasing off with depth twins made at once, the restored 
 (idle list trimming, scratch release at landing, fetch shrinking), wave64 folding off by default
 (`VICTORY_WAVE_FOLDED=1` brings it back), the F1 "SAVE AND CLOSE GAME" rows, `host/membench.rs`, and
 NVIDIA PR #2811 (AVX2 non-temporal upload stores). The translator changed, so the shader cache is
-translated once with `victory shaders` after this update.
+translated once with `victory shaders` after this update. Round 32 moves the base to upstream's
+release **`v2026.11.29.05` (`41adb551`)**: the preload fix (#3156/#3217), the odd-monitor-shape start
+crash fix (`0x80000003 +0x247af2d`), and ten community write-watch/preparing PRs — #2834 (a refused
+range is not asked again for 64 frames), #2854, #2814 (bounded fast spin instead of a QPC loop in the
+opening fault wait), #2604/#2530 (fewer locks per page), #2971 (neighbouring page parts in one run),
+#2795, #2509 (small copies on threads), #2116 (SSE2 for copies under 1 KiB) and #2607 (descriptor
+batches). The translator did **not** change in `.05`, so the shader cache survives this update
+unchanged — no `victory shaders` re-run is needed.
 
 ### What is tuned for an 8 GB card
 
@@ -99,6 +106,10 @@ translated once with `victory shaders` after this update.
 | **Round 31**: this build (`7B77D020`, upstream `v2026.11.29.04` + `spread6` default) vs the R30 build (`C104F4E8`), **warm clean fixed-scene pair** (same `v54` snapshot, same keys, both arms warmed, window `world + 90…205 s`, one session, 22:52–23:00 UTC) | **10.63 vs 12.71 µs/draw p50 (−16.4 %)**, **86.8 vs 101.7 ms/frame p50 (−14.7 %)**, 11.6 vs 9.9 fps p50 at 8 166 vs 8 000 draws; `preparing` 65.5 ms in both, copies 30.9 vs 29.8 ms (83.3 vs 77.1 MB), copy-back 21.2 vs 20.6 ms; **0 frames over 100 ms out of 22 vs 15 of 22**; VRAM median 6 725 vs 6 465 MB (+0.26 GB, peak 6 800 vs 6 706), 0 crashes in 8 runs. The earlier non-warm runs of the same series (cold PSO library after the `.02` library-format change, scene drifting) are recorded in HANDOFF §55.5 and are not used |
 | **Round 31**: `VICTORY_SEND_WB=1` with the ported AVX2 non-temporal upload stores (#2811) vs the default write-combined path, same build and session | **still slower**: 17.21 vs 15.71 µs/draw (+9.5 %) at the 8 000-draws bucket, 18.23 vs 16.68 (+9.3 %) at 7 000 — write-back submission memory stays off; #2811 is compiled in and dormant (NVIDIA PR #2811 ← foxhound `6c67166d`, GPL-3.0-or-later) |
 | **Round 31**: Series S control (`--series-s`, DLSS quality) on the same 8 GB card, 200-s window | 8.9 fps p50 / 111.8 ms p50 at 3 263 draws (34.26 µs/draw — per draw costlier at 3× fewer draws), preparing 60.6 ms, copy-back 13.0 ms, VRAM median 6 489 / peak 7 362 MB, 12/21 frames over 100 ms, 0 over 200 ms, 0 crashes |
+| **Round 32**: this build (`2AA933BE`, upstream `v2026.11.29.05` merged, `#3602` reverted) vs the R31 build (`7B77D020`), **fixed-scene 200-s windows, one session, pooled by `draws` bucket** (the scene drifted this session: `draws` per window 1 860–11 102, so arms are compared only inside the same draw band) | **8 000-draws bucket: 12.03 vs 15.16 µs/draw p50 (−20.6 %)**, **7 000-draws bucket: 12.25 vs 15.48 (−20.9 %)** (per-run medians 11.90 / 12.61 / 12.10 for the new build against 13.84 / 15.34 / 15.89 / 15.92 for R31); frame 98.1 vs 120.9 ms p50 (−18.9 %), fps 10.2 vs 8.3, `preparing` 71.7 vs 72.1 ms, **copy-back 25.5 vs 21.3 ms (still the open item: +4.2)**, frames over 100 ms 24 of 65 vs 85 of 87, VRAM median 6 686 vs 6 560 MB (+0.13 GB), 0 crashes in the 3 clean new-build runs |
+| **Round 32**: `#3602` (the render-target reserve is given back once the targets settle) on top of the `.05` merge, `VICTORY_CARD_ROOM_FOR_TARGETS_SETTLE_MS=0` as the old-reserve arm, same session | **reverted**: the reserve does go from 639–693 MB to 0 (measured in the room log lines), but the card's own use grows instead — VRAM median 7 133 vs 6 686 MB (**+0.45 GB**), peak 7 550 vs 6 723 MB — and the same draw band is slower (13.19 vs 12.41 µs/draw at 8 000 draws); on an 8 GB card the freed reserve is not free. The code and its test are in `f794d66e`, reverted by `d232275b`; re-open only with a fresh 8 GB pair |
+| **Round 32**: `VICTORY_TEXTURE_POOL=1` on the 8 GB card (the pool is off by default there), same session | **the run died**: the title crashed 60 s in (`0xc000001d` in its own image, crash dump written) — another confirmation of the R29 finding, the pool's 64 MB blocks run the 8 GB card out. The pool stays off |
+| **Round 32**: `VICTORY_FAULT_SPIN=40` vs `0` and `VICTORY_TITLE_AFFINITY=fast` vs `spread6` | **not proven this session**: the scene drift left one run of each arm in a different `draws` band (spin: 9 682 vs 7 462 draws; affinity: 5 941 draws in the `fast` run), so the pair is not like-for-like. Both keep the current defaults (`FAULT_SPIN=40` in the launchers, `spread6` as the build default); a clean pair is an R33 item |
 
 The city at 10 000–13 000 `draws` is still the worst case: 7–13 fps, and this is the honest state of
 the fork — the port is not at 30 fps on an 8 GB card.

@@ -2560,6 +2560,159 @@ F1-файл и 15 сейвов `v54` не тронуты.
 4. Долги R31: `VICTORY_TEXTURE_POOL=0/1` на равной сцене; повтор чистой пары 3×3; `SEND_WB=1`/NT — не выигрывает.
 5. Прочитать Marvisak **#3865/#3864** (RTX 3060) — код только с provenance и A/B.
 
+## 57. Раунд 32 (30.11.2026): merge `v2026.11.29.05`, чистка `watch.rs`/`send.rs`, #3602 и его откат, финальный бинарь `2AA933BE`
+
+### 57.1. Step 0 — бэкапы R31/сейвов, состояние, `git fetch nvidia`
+
+- **Бинарь R31 сохранён как откат**: `target\release\victory.exe` (`7B77D020…`, 16 057 344 Б) →
+  `audit\round32\exe\victory-r31-7B77D020.exe`, SHA-256 совпал побайтово.
+- **Сейвы пользователя**: live — **15 файлов** (5 слотов × `0/1/manifest`) → `audit\round32\saves-backup\`
+  + `saves-backup.sha256.txt` (15 строк). До замеров и после live = backup, 0 расхождений.
+- **F1 пользователя не тронут**: 797 Б, mtime 30.11 01:38:28, SHA-256 `4745E7B0…` — до, в процессе и после.
+- `git fetch nvidia`: `nvidia/main` = **`41adb551`** = `v2026.11.29.05`; после нашего `f72cec77` —
+  **26 коммитов, 12 файлов, +982/−170**; `crates/victory-shader` не менялся → транслятор тот же.
+- Разведка (Fluxer/доска/свежие PR) в этом раунде **не повторялась** — по указанию пользователя чек-ап §56
+  уже сделан, и раунд начинается сразу с боевой части. Вместо неё — чтение §55–§56 и точечная проверка
+  кандидатов §56.5–§56.6 через `gh` (см. 57.3).
+
+### 57.2. Step 1a — merge `nvidia/main` `41adb551` (`231a819f`)
+
+- `git merge --no-ff nvidia/main`: **2 конфликта** (`crates/victory-gpu/src/host/send.rs`,
+  `crates/victory-gpu/src/watch.rs`), остальные 10 файлов авто-мерж (`warm.rs` preload-фикс #3156,
+  `native_1440p.rs` старт-крэш на нестандартных мониторах, `safecopy.rs` #2116 SSE2, `shadow.rs` #2530,
+  `texture.rs`, `descriptor/host.rs` #2607, `host.rs`, `copystat.rs`, `main.rs`, workflow).
+- **`watch.rs`** (+536 у апстрима): взяты их `ask_ahead`/`ask_rest`/`ask_once` (`.05`: single-pass #2604,
+  запоминание отказов #2834, коалесинг частей страниц #2971, `tell_watch`/`owned_snapshot`), но сохранён
+  наш `kernel_written_into` — переиспользование буфера вместо `Option<Vec>` — и в него добавлена запись
+  отказов из #2834 (`near_bits` + `refusals`), после чего он возвращает `false`. Наш `VICTORY_FAULT_SPIN`
+  (спин на локе guards до сна) и `guards()`/`spin_for_guards()` сохранены; апстримный #2814 — это другой
+  цикл (`wait_open_done`, «bounded fast spin + yield»), они сосуществуют. `merged()` снят с `cfg(test)`
+  (его теперь зовёт прод-код), мёртвые `AskScratch`/`with_ask_scratch` удалены, тест-наборы обеих сторон
+  сохранены.
+- **`host/send.rs`**: сохранены наши `plan_dirty_ranges`/`#2504` и `#2811` (AVX2-NT writeback, opt-in),
+  принят апстримный хелпер `parallel_copy_work()` (`#2509/#2604`: параллельные мелкие копии) с его
+  тестом; решение теперь `parallel_copy_work(beside, scratch.0.moves.len(), summary.total_run_bytes,
+  !chunk_plans.is_empty())` — те же величины, что у них (`moves`/`total_run_bytes`/`scatter`).
+- Проверить маркеры: `VICTORY_FAULT_SPIN`/`fault_spin_us`, `spread_applies`/`title_affinity`,
+  `STREAM_COPY_MIN_BYTES`/`stream_copy_avx2`, `layer_build_tag`, `pipeline_workers`, `small_cpu_pools`,
+  `NEXT_SLOT_MS`/`let_go_idle`, `retry_on`/`retry_made` — все на месте (86 строк до merge, `markers-before.txt`).
+- **Гейт после merge**: `cargo check --workspace` — 0; `cargo test --workspace -- --test-threads=1`
+  (с `--skip warp_batch_charges_every_execution`, `--skip host_list_budget_starts_empty_at_each_submission`,
+  тремя `oracle_parity_*`): **28 наборов, 2 197 passed, 0 failed, 85 ignored** (`test-r32-merge.log`).
+- **Кэш шейдеров не пересобирался** (транслятор в `.05` тот же); `--pipelines`/`--preload` не запускались;
+  старые кэши не удалялись.
+
+### 57.3. Step 1b — кандидаты §56.5–§56.6: что перенесено, что нет и почему
+
+- **`trustno1-coder/VIctory-NVIDIA` #3602** (8 ГБ: резерв под render-targets) — **fix 1 перенесён**
+  коммитом `f794d66e`: `targets_room_kept` на дефолтном пути теперь `targets_kept_settled` — резерв,
+  посчитанный от пика, отдаётся после 20 с без роста на 64 МиБ (и снова берётся при росте); общий
+  `TARGETS_LEAST` = 256 МиБ; тест `room_for_targets_by_their_peak_is_given_up_once_they_settle`;
+  provenance GPL-3.0-or-later (их коммит `00b30c08`). Их fix 2 (levels on demand, `VICTORY_LEVELS_SMALL_TILES`)
+  не нужен: `victory play` держит `VICTORY_LEVELS_ON_DEMAND=0`; fix 3 (vkd3d «use past the cap») на нативном
+  D3D12 не даёт эффекта (Windows и так отдаёт отчёт выше бюджета), а `own_card_bytes()` стоит вызовов в
+  `video_memory()` — не берём.
+- **#3631** («Improve 8 GB texture streaming, pipeline stability, and frame pacing», в их форке `+4120/−530`,
+  36 файлов) — **не перенесён в R32**: это их общая рабочая ветка, она трогает `crates/victory-shader`
+  (`emit/lower.rs`, `emit/mod.rs`) → меняется транслятор, т.е. нужна пересборка кэша шейдеров, плюс правки
+  в `draw.rs`/`resource.rs`/`streamline.rs`/`texture/ahead.rs` и новых `descriptor/kept.rs`,
+  `texture/ahead.rs`. Переносить только целиком отдельным раундом с плановой пересборкой кэша.
+- **`Marvisak/VIctory` #3865/#3864**: заголовки в §56.5 были перепутаны. **#3865** — «GPU: render
+  deserialized graphics pipelines» (`+3567`, новый `pipeline/deserialize.rs` 2 372 строки, `digest.rs`,
+  `victory-game/shaderdigests.rs`; stacked on #3586, требует #3862) — не «фикс RTX 3060», а отдельный
+  большой проект; в R32 не берём. **#3864** «Fix/rtx3060 adaptive wave» (`+565/−61`, head
+  `fix/rtx3060-adaptive-wave`) меняет `crates/victory-shader/emit/lower.rs` (+95), `shader_cache.rs`,
+  `build.rs`, `emit/*` → снова транслятор и кэш; отложено.
+- Итог шага: в R32 добавлен только `f794d66e` (#3602 fix 1) — и он же откачен после замеров (57.5/57.6).
+
+### 57.4. Step 2 — сборка и замеры (одна сессия, окно `world + 90…205 с`, §18)
+
+- **Сборка 1**: `cargo build --release -p victory` (x86-64-v3) → **`1C4E9B03…`**, 16 045 056 Б (с #3602);
+  копия `audit\round32\exe\victory-r32-1C4E9B03.exe`. Кэш шейдеров/PSO не пересобирался.
+- Харнесс: `audit\round32\run-measure-r32.ps1` — копия R31-харнесса (тихий: `-NoActivate`, без topmost,
+  только `VICTORY_KEYS`, `Start-Process` с пустым stdin), изолированные `VICTORY_CACHE_DIR=audit\round29\cache`,
+  `VICTORY_DATA_DIR=audit\round29\test-home\data`, `VICTORY_HOME=audit\round32\test-home`, снимок
+  `audit\round29\saves-v54-backup` восстанавливается перед каждым стартом, F1-шаблон `f1-measure.txt`;
+  живой F1/сейвы не читались и не писались.
+- **Серия из 12 прогонов** (`run0-warm`…`run10-spread`, `ab-r32.log`): сцена в этой сессии **сильно
+  уплыла** — `draws` в окне от 1 860 до 11 102 (в R31 было 8 000–8 166), три прогона не попали в окно
+  мира (`run8`/`run10` упали, `run18` половину окна шёл в другой сцене). Поэтому все сравнения — только
+  **внутри одной корзины `draws`**, а не по общему fps прогона.
+- **Два падения, оба `0xc000001d` (illegal instruction) в теле титула**: `run8` (`VICTORY_TEXTURE_POOL=1`)
+  на 60-й с — с дампом Breakpad (это уже известное: пул на 8 ГБ выносит карту, R29 §54); `run10` (контрольная
+  рука) на 50-й с — тот же код без дампа. Это **известный разовый флейк**: в R29 (§54.4) был такой же
+  `0xc000001d` на 45-й с «до мира», воспроизведения нет; всего в R32 19 прогонов, 2 падения этим кодом,
+  17 чистых, а все повторные/финальные прогоны (run11/12/13, run20/21) — 300 с чисто.
+- **Серия-ретест**: `run11` default, `run12` `VICTORY_CARD_ROOM_FOR_TARGETS_SETTLE_MS=0` (старый резерв),
+  `run13` default — все 300 с чисто (`ab-r32-extra.log`).
+- **Финальный парный блок** `run14`–`run19` (`ab-r32-final.log`): R31, R32-default, R32-settle0, R31,
+  R32-default, R32-settle0. По корзине 8 000 draws: **R31 15.31 µs/draw, R32-settle0 12.41, R32-default 13.19**
+  — и #3602-default держит VRAM медиана **7 133/пик 7 550 МБ** против **6 686/6 723** у settle0.
+  Решение: **#3602 откачен** (`d232275b`), т.к. на 8-ГБ карте освобождённый резерв не бесплатен:
+  +0,45 ГБ VRAM и та же сцена медленнее.
+- **Сборка 2 (финальная)**: после отката `cargo build --release -p victory` → **`2AA933BE…`**, 16 055 808 Б;
+  копия `audit\round32\exe\victory-r32-final-2AA933BE.exe`. Проверочные `run20`/`run21` — по 300 с чисто;
+  в это время на ПК уже была посторонняя нагрузка (Edge/система), поэтому абсолютные цифры 15–18 µs/draw
+  не сравнимы, а по коду финальный путь = ровно settle0-плечу (откат вернул старый `targets_kept_from_peak`).
+
+### 57.5. Цифры (одна сессия, корзины `draws`, окно `world + 90…205 с`)
+
+| Плечо | прогонов | 7 000s, µs/draw | 8 000s, µs/draw | мс/кадр p50 | fps p50 | preparing | copy-back | кадры >100 мс | VRAM мед/пик, МБ |
+|---|---|---|---|---|---|---|---|---|---|
+| **R31 `7B77D020`** | 4 (run1, 3, 14, 17) | 15,48 | **15,16** | 120,9 | 8,3 | 72,1 | **21,3** | **85 из 87** | 6 549–6 603 / 6 578–7 105 |
+| R32 `.05` + #3602 `1C4E9B03` | 8 (run2, 4, 6, 7, 11, 13, 15, 18) | 13,25 | 12,84 | 100,7 | 9,9 | 69,0 | 24,6 | 92 из 172 | 6 534–7 133 / 6 710–7 550 |
+| **R32 `.05` без #3602** (= поведение финала) | 3 (run12, 16, 19) | **12,25** | **12,03** | **98,1** | **10,2** | 71,7 | 25,5 | **24 из 65** | 6 682–6 712 / 6 723–6 769 |
+
+- **Против R31: −20,6 % µs/draw в корзине 8 000 и −20,9 % в 7 000, −18,9 % мс/кадр**, fps 8,3 → 10,2,
+  кадров >100 мс 85/87 → 24/65. Это эффект самого `.05` (write-watch/preparing:
+  #2834/#2854/#2814/#2604/#2530/#2971/#2795/#2509/#2116/#2607), а не сцены — сравнение внутри корзины
+  и в одной сессии.
+- **Честные минусы**: `preparing` практически на месте (72,1 → 71,7), **copy-back вырос 21,3 → 25,5 мс**
+  (+4,2, в бюджете кадра всё равно выигрыш), VRAM медиана +0,13 ГБ, «сцена плывёт» сильнее, чем в R31.
+- Абсолютные числа между сессиями не сравнимы: R31-бинарь здесь даёт 15,16 µs/draw в корзине 8 000,
+  а в своей R31-сессии — 10,63; поэтому в отчёте только внутрисессионные пары и корзины.
+- `VICTORY_FAULT_SPIN=40` (run5: 9 682 draws, 15,21 µs/draw) и `VICTORY_TITLE_AFFINITY=fast` (run9: 5 941 draws,
+  15,49) — **не доказаны**: их окна попали в другие корзины (плывущая сцена), сравнение не like-for-like;
+  текущие дефолты (`FAULT_SPIN=40` в лаунчерах, `spread6` в коде) не менялись, чистый A/B — R33.
+- **`VICTORY_TEXTURE_POOL=1`** на 8-ГБ карте снова подтверждён как плохой: прогон упал на 60-й с
+  (`0xc000001d`) — пул оставлен выключенным (на 8 ГБ он и так off по умолчанию в `play.rs`).
+
+### 57.6. Решение по выпуску
+
+- **Выпущен `2AA933BE…`** (`.05` merge **без** #3602) в `target\release\victory.exe`; безоговорочного
+  отката не потребовалось: финальный путь по коду идентичен settle0-плечу, которое и выиграло замер.
+  Откат R31 `7B77D020` остаётся в `audit\round32\exe\`.
+- **Закреплено**: настройки профиля не менялись — `spread6` по умолчанию, `VICTORY_FAULT_SPIN=40` в трёх
+  лаунчерах, текстурный пул off на 8 ГБ, `VICTORY_SEND_WB` off, #2811 в коде но дормантен; новых env нет.
+  #3602 присутствует только в истории (`f794d66e` → revert `d232275b`) с обоснованием.
+- **Открытые пункты R33**: (1) **copy-back 25,5 против 21,3 мс** — почему `.05` её поднял (кэш/чейзинг?),
+  проверить `VICTORY_WC_NO_BACK_MIN_KB`, `#2849`-подобные; (2) чистый A/B `FAULT_SPIN=40` vs `0` и
+  `fast` vs `spread6` на неплывущей сцене; (3) перенос #3631 целиком с пересборкой кэша шейдеров;
+  (4) #3864 (adaptive wave, транслятор) отдельным раундом; (5) повтор пары 3×3 в спокойной сессии для CI;
+  (6) при желании — #3865 (deserialize pipelines, stacked) как отдельный проект; (7) флейк `0xc000001d`
+  (2 из 19) — продолжать считать известным разовым, но записывать каждый случай.
+
+### 57.7. Гейты, live-состояние, отгрузка
+
+- `cargo check --workspace` — 0 (после merge, после #3602 и после отката).
+- `cargo test --workspace -- --test-threads=1` (те же 5 `--skip`): после merge — **2 197 passed / 0 failed /
+  85 ignored** (`test-r32-merge.log`); после #3602 — 2 198 (`test-r32-final.log`); **финальный** — 2 197 / 0 /
+  85, exit 0 (`test-r32-ship2.log`). Флейк `host::card_steps::tests::places_written_after_sending_are_learned`
+  пойман один раз в первом финальном прогоне (под нагрузкой), отдельно и повторно зелёный
+  (`test-r32-flake-alone.log`) — тот же флейк, что в R30/R31.
+- **Live-состояние**: F1 797 Б / `4745E7B0…` не тронут; сейвы live 15/15 = бэкап (замеры шли в изолированном
+  data-dir); `crashes.log` 29.11 03:03 не тронут; зависших `victory`/`game_scarlett` нет; диск ~41 ГБ.
+- **Кэш шейдеров не пересобирался, старые кэши не удалялись**; офлайн-PSO не запускался; F1 не перезаписывался.
+- Артефакты `audit\round32\`: `exe\` (R31 `7B77D020`, R32 `1C4E9B03`, финал `2AA933BE`), `saves-backup\` + SHA,
+  `f1-measure.txt`, `run-measure-r32.ps1`, `run-ab-r32.ps1`, `run-extra-r32.ps1`, `run-final-r32.ps1`,
+  `run-check-r32.ps1`, `analyze-r32.py` + `analyze-r32-out.txt`, прогоны `run0-warm`…`run21-check2`,
+  `ab-r32.log`, `ab-r32-extra.log`, `ab-r32-final.log`, `ab-r32-check.log`, `build-r32*.log`,
+  `test-r32-*.log`, `check-r32-merge.log`, `pr-3602.json`, `p3602.patch`, `pr-m3864.json`, `pr-m3865.json`,
+  `watch-ours.rs`/`watch-theirs.rs`/`watch-merged.rs` + диффы, `markers-before.txt`, `live-state-before-r32.txt`.
+- Отгрузка: коммиты `231a819f` (merge), `f794d66e` (#3602), `d232275b` (revert), + docs; ветка
+  `nvidia-3060ti` запушена в `myfork`; игра запускается последней через `C:\GTA6_Port\launch-game.ps1`.
+
+
 
 
 

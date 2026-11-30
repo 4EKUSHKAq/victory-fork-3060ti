@@ -2463,5 +2463,103 @@ F1-файл и 15 сейвов `v54` не тронуты.
   прогоны `run0-warm`…`run7-new3`, `shaders-r31.log`, `build-r31.log`, `test-r31-*.log`,
   `p2811-send.patch`, `p2812.patch`, `p2813.patch`, `live-state-before.txt`, `cache-sync-r31.log`.
 
+## 56. Чек-ап всей инфраструктуры (30.11.2026, 10:00 +05:00) — после R31 и перезагрузки
+
+Проведён по запросу пользователя: система, репозиторий, бинарь/живые данные, research-стор
+(Fluxer), доска ZSlayerHQ, свежие PR, артефакты. Полные отчёты — в `audit\checkup-20261130\`:
+`state-checkup.md`, `radar-checkup.md`, `fluxer-delta-checkup.md`, `zslayer-board-checkup.md`,
+`board.md`/`board.html`; сырьё — там же (`posts-fresh.json`, `checkpoint-before.json`,
+`fluxer\amdrt-thread.json`, `inbox-checkup.json`, `release-05.json`).
+
+### 56.1. Система и живые данные
+
+- Windows 11 Pro **build 26300**, загружен **30.11 09:52:35** (после штатного выключения в 04:27);
+  RAM 31,9 ГБ (свободно 21,6); RTX 3060 Ti 8192 MiB, драйвер **621.40**, 38 °C; диск C: **41,3 ГБ**.
+  Процессов `victory`/`game_scarlett` нет, Edge не трогали.
+- `target\release\victory.exe` = **`7B77D020…`**, 16 057 344 Б (30.11 03:15) — R31 на месте;
+  откат R30 (`audit\round31\exe\victory-r30-C104F4E8.exe`) и копия R31 на месте.
+- **F1 пользователя не тронут**: 797 Б, mtime 30.11 01:38:28, SHA-256 `4745E7B0…`.
+- **Сейвы: 15/15 совпадают с бэкапом R31**; новейший mtime 01:41:40 — новых сохранений не было.
+- `crashes.log` 16 296 Б, mtime **29.11 03:03** — новых записей нет.
+- Кэши: шейдеры 5,77 ГБ (256 бакетов), `host-pipelines.bin` 364,1 МБ (тёплый R31), 10 build-каталогов
+  `images`; старые `pipelines-main3060ti-archive` и `shaders-r18-water32` не тронуты.
+- Прошлая живая сессия (04:25→04:27, 123 с) закрыта **на экране загрузки** (14 draws/frame, ~800 fps),
+  крэшей нет, `shots=2`, `restarts=0`; в `err.log` нет `panicked`/`unhandled`/`device removed`/`0x80000003`;
+  `affinity: … in mode Spread … result=1 error=0` — `spread6` по умолчанию работает, `Err(87)` нет.
+  **Пользователь тогда не успел войти в мир** — игру можно запускать заново в любой момент.
+- Артефакты `audit\round31\`: **1 905 файлов, 327 МБ** — целы (exe×2, бэкап сейвов+SHA, прогоны,
+  тесты, шейдеры, патчи); чек-ап — `audit\checkup-20261130\`.
+
+### 56.2. Репозиторий и апстрим — ВЫШЕЛ НОВЫЙ РЕЛИЗ
+
+- Ветка **`nvidia-3060ti` = `3915f0e8`**, дерево чистое, **local = `myfork/nvidia-3060ti`**;
+  `main-3060ti` (`92783a60`) и старые `pr-*` не трогались.
+- `git fetch nvidia`: **`nvidia/main` = `41adb551` = `v2026.11.29.05`** (опубликован 29.11 22:54Z).
+  После нашего `f72cec77` — **26 коммитов, 12 файлов, +982/−170**: `watch.rs` +536, `shadow.rs` +208,
+  `descriptor/host.rs` +131, `safecopy.rs` +71, `host/send.rs` +45, `native_1440p.rs` +32, `warm.rs` +41,
+  `host.rs` +6, `texture.rs`, `copystat.rs`, `main.rs`, game-requests workflow.
+- Release notes `.05`: (1) фикс preload (#3156/#3217) — короткий список пайплайнов больше не заменяет
+  полный прогрев; (2) фикс старт-крэша `0x80000003 +0x247af2d` на мониторах <1440 строк / >16:9
+  (наш 2560×1440 не затронут); (3) **10 community-PR по write-watch/preparing**: #2834 (отказанные
+  диапазоны не переспрашиваются, ~385/кадр), #2854, **#2814** (bounded fast spin + yield вместо
+  QPC-цикла в opening fault wait), #2604/#2530 (меньше локов на страницу), #2971 (соседние куски
+  страницы одним прогоном), #2795 (refresh без копирования записей страниц), #2509 (мелкие копии
+  на потоках), #2116 (**SSE2 для копий <1 КиБ, 3–4×**), #2607 (пачки дескрипторов). Это прямое
+  попадание в наш лимит `preparing`.
+- **Транслятор шейдеров в `.05` не менялся** (`crates/victory-shader` в дельте нет) → кэш шейдеров
+  после merge пересобирать не обязательно.
+- **Конфликты R32 ожидаемы**: `watch.rs` (наш `VICTORY_FAULT_SPIN`/`spin_from`), `host/send.rs`
+  (наш #2811 AVX2-NT), `host.rs` и `descriptor/host.rs` (#2504/#2647), `shadow.rs`.
+- Рекон-клон `victory-nvidia-test`: working tree `d12eb1b2`, но `origin/main` уже `41adb551`.
+
+### 56.3. Research (Fluxer `agents-corpus`, строго read-only)
+
+- Стор: `last_sync` **2026-11-30T05:02:55Z**, **556 сообщений (+1)**, вложений **249 (+1)**, постов 18;
+  `index.tsv`/`claims.tsv` пересобраны. Браузер не закрывался (копия профиля без залоченных cookies).
+- За окно ≈7 ч 45 мин — **ровно 1 новое сообщение**: `18:55:22Z` **Schism|7900XTX** в
+  `[AMD] Ray Tracing & Lighting`, Done: «компактирование соседнего mesh меняет достижимость
+  треугольника лучом» (дерево 3 648 Б внутри 82 176 Б, 42 указателя за пределами; тестовый луч
+  восстановился после отката, игровой — нет; RX 7900 XTX, RT on, 4K). Вложение
+  `amd-compaction-ray-report.txt` скачано. **К нашему профилю не применимо** (AMD + RT, у нас RT off).
+- Остальные 17 тредов не менялись; WORKING ON без изменений (239 replies, чекпойнт `1576686569081810944`).
+  Claim'ов 156: 4 open, 7 stale; открытые — Schism (AMD RT, закрыл один Done) и `fear` (NVIDIA:
+  Q-RAM-02 pre-grow send-upload; проверка vercetti на RTX 4060). Новых claim'ов под 6C/12T/8 ГБ/preparing нет.
+- 11 «отсутствующих» вложений — известные протухшие ссылки из R30, новых потерь нет.
+
+### 56.4. Доска ZSlayerHQ (снимок 30.11 04:45 UK)
+
+- **125 open / 22 merged / 46 waiting on Ben / 27 parked**; прогресс: Native memory 5/31,
+  Frame time and loading 4/40, Shaders 2/17, Descriptor slots 0/3, Picture faults 7/35, RT/DLSS 0/4.
+- Recent moves: U2 (issue #47) merged, **P35** (два wave64-фолда) merged, T67 (overlays) merged,
+  P28 (neon-green машины) merged, M34 (copy-back на карте) merged, S36 (двойная работа в hot paths) merged.
+- Для нас: **T92** (6 ядер + малая память), **T53** (бюджет 12 ГБ), **W47** (семь тумблеров),
+  **T96 (новый)** — титул останавливается на своём breakpoint при переводе шейдеров на холодном кэше
+  (перекликается с нашим `0x80000003`-опытом; проверить на `.05`), **T95** — аудит переключателей
+  лаунчера. Доска не меняет план R32.
+
+### 56.5. Свежие PR (обновлены с 29.11 21:00Z)
+
+- **`Marvisak/VIctory`**: **#3865 `fix/rtx3060 adaptive wave`**, **#3864 `fix/rtx3060 portable heap`** —
+  прямо RTX 3060; #3870 (capped heap 2^18 dynamic slots), #3861 (dynamic descriptor budget),
+  #3871 (indirect mesh grids), #3868/#3863/#3862/#3869.
+- **`fxceless/victory-fork`**: #1532 (спекулятивные текстурные heaps при малом бюджете), #1531.
+- **`readmet3xt-lab/foxhound`**: #73 staged-file policy, #72 fault-book order, #71 water readback, #70 empty-EXEC guard.
+- **`101Leafy/victory-leafy`**: #57 mono convolver по умолчанию, #56 loose compute PSO off, #54/#55.
+- **`xcl-dev/xcl`** — только идеи/цифры (GPL-2.0); `XSEmu` — launcher-тесты; остальные без полезного.
+
+### 56.6. План R32, обновлённый по чек-апу
+
+1. **Merge `v2026.11.29.05`** (`f72cec77..41adb551`) в `nvidia-3060ti`: развести `watch.rs`,
+   `host/send.rs`, `host.rs`, `descriptor/host.rs`, `shadow.rs`, сохранив `FAULT_SPIN=40`, #2811,
+   `#2647/#2587/#2504`, `#2361/#2549/#2616`, `build-<hash>` images; кэш шейдеров не пересобирать
+   (транслятор не менялся); гейты + тёплая пара 200 с (R31 `7B77D020` как база).
+2. Сравнить наш `VICTORY_FAULT_SPIN=40` с новым bounded-spin из #2814 (в `.05` уже есть) — возможно,
+   свой spin снять; A/B `fast` vs `spread6` (долг R31).
+3. **#3631** (8 ГБ texture streaming / pipeline stability / frame pacing) и **#3602** (8 ГБ VRAM) —
+   после merge; **#3523** guards spin против нашего FAULT_SPIN; **#3694** write tracking.
+4. Долги R31: `VICTORY_TEXTURE_POOL=0/1` на равной сцене; повтор чистой пары 3×3; `SEND_WB=1`/NT — не выигрывает.
+5. Прочитать Marvisak **#3865/#3864** (RTX 3060) — код только с provenance и A/B.
+
+
 
 

@@ -915,42 +915,6 @@ fn ahead_gap() -> usize {
     })
 }
 
-/// The gap a submission's one asking joins its ranges over
-/// ([`ask_once`], [`once_gap`]): 2 MiB.
-const ONCE_GAP: usize = (2 << 20) / PAGE;
-
-/// [`ONCE_GAP`], or `VICTORY_ONCE_GAP_KB` to try another (8192: as it was
-/// until 2026-12-01, [`AHEAD_GAP`]; `VICTORY_AHEAD_GAP_KB` is
-/// [`ask_ahead`]'s, which a submission with its one asking never makes).
-///
-/// An asking costs by the megabyte asked about, written or not: 0.9 to 1.3
-/// microseconds a MiB and some 2.5 a call on a quiet machine (measured apart
-/// from the title, 2026-11-30, Windows 10 19045), and several times that
-/// while the title maps and unmaps its memory, since every asking waits for
-/// the process's address-space lock: 1,350 MB asked about a frame in 6 to 9
-/// ms in the opening's short scenes (runs nb-1, m-base2). So the pages
-/// between two pieces are worth walking for less than the 8 MiB that
-/// 30-70 microseconds a call once made right.
-///
-/// In the title (street scene, 2560x1440, RTX 3090, run cr-ab-ask of
-/// 2026-12-01, 8 MiB and 2 MiB in turn every 10 s, three phases each): 240
-/// askings over 1,376 MB in 3.16 ms of the kernel's against 305 over 1,101
-/// MB in 2.67, the submitting thread's "asking the write watch" 4.30 -> 3.80
-/// ms a frame. That pair says some 2 microseconds a MiB and 1 to 2 a call
-/// there. Smaller gaps were not measured; the frame, which the card bounds
-/// there, did not move.
-fn once_gap() -> usize {
-    static GAP: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
-    *GAP.get_or_init(|| {
-        let asked = std::env::var("VICTORY_ONCE_GAP_KB").ok().and_then(|v| v.trim().parse::<usize>().ok());
-        let gap = asked.map_or(ONCE_GAP, gap_pages);
-        if asked.is_some() {
-            tracing::info!(kb = gap * (PAGE >> 10), "a submission's one asking joins ranges over this gap (VICTORY_ONCE_GAP_KB)");
-        }
-        gap
-    })
-}
-
 /// A gap of `kb` KiB in pages.
 fn gap_pages(kb: usize) -> usize {
     kb.saturating_mul(1 << 10) / PAGE
@@ -1218,7 +1182,6 @@ pub(crate) fn ask_once(ranges: &[(usize, usize)]) {
     }
     pieces.sort_unstable();
     pieces.dedup();
-    let gap = once_gap();
     let mut runs = Vec::new();
     let mut i = 0;
     while i < pieces.len() {
@@ -1226,7 +1189,7 @@ pub(crate) fn ask_once(ranges: &[(usize, usize)]) {
         let mut last = pieces[i].1;
         let mut k = i + 1;
         while k < pieces.len()
-            && pieces[k].0 <= last + gap
+            && pieces[k].0 <= last + AHEAD_GAP
             && last.max(pieces[k].1) - first <= AHEAD_MAX
         {
             last = last.max(pieces[k].1);

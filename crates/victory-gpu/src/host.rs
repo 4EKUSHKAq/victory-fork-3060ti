@@ -4585,10 +4585,6 @@ struct Deferred {
     /// Buffer ranges refreshed since the last title copy (host copy,
     /// address, bytes): refreshing them again would find the same bytes.
     refreshed: std::collections::HashSet<(usize, usize, usize), std::hash::BuildHasherDefault<AddressHash>>,
-    /// Per host copy, the last run of bytes refreshed since the last title
-    /// copy (from, to): overlapping and adjoining refreshes joined
-    /// ([`refresh_within`]).
-    within: ByCopy<(usize, usize)>,
     /// Ranges declared written by shaders since the list last wrote title
     /// memory (host copy, address, bytes): declaring them again would
     /// change nothing.
@@ -4658,7 +4654,6 @@ impl Deferred {
     /// date before them is not any more.
     fn title_written(&mut self) {
         self.refreshed.clear();
-        self.within.clear();
         self.gpu_written.clear();
         self.filled.clear();
         self.constants.clear();
@@ -4693,7 +4688,6 @@ impl Deferred {
         self.kept.clear();
         self.bound.clear();
         self.refreshed.clear();
-        self.within.clear();
         self.gpu_written.clear();
         self.filled.clear();
         self.constants.clear();
@@ -12349,9 +12343,6 @@ impl HostList {
         let mut deferred = self.deferred();
         let key = (std::sync::Arc::as_ptr(shadow) as usize, address, len);
         if deferred.refreshed.insert(key) {
-            if refresh_within() && held_within(&mut deferred.within, key.0, address, address + len) {
-                return;
-            }
             deferred
                 .copies
                 .push(Step::Refresh(shadow.clone(), address, len));
@@ -12375,9 +12366,6 @@ impl HostList {
         }
         let key = (std::sync::Arc::as_ptr(shadow) as usize, address, len);
         if deferred.gpu_written.insert(key) || !declare_once() {
-            // (Its refreshes from here on are made around what the shaders
-            // write, each where it stands: [`refresh_within`] starts anew.)
-            deferred.within.remove(&key.0);
             deferred.copies.push(Step::GpuWrite(shadow.clone(), address, len));
         }
     }
@@ -13902,83 +13890,6 @@ mod written_spans_tests {
         found.sort_unstable();
         assert_eq!(found, [(1, 10, 40), (4, 7, 9)]);
     }
-}
-
-/// Whether a list leaves out a refresh of bytes that a refresh it recorded
-/// since its last title copy holds already (on; `VICTORY_REFRESH_WITHIN=0`:
-/// every range that is not the very same goes in, as before).
-///
-/// A list records a refresh for every view its draws bind, and leaves out
-/// those of the very same range ([`Deferred::refreshed`]); a range inside
-/// one recorded before, as a draw's piece of a vertex buffer bound whole
-/// earlier is, went in as a step of its own. The submitting thread walks
-/// every such step three times (the spans it asks the write watch about,
-/// those it refreshes in front, and the steps themselves), some 23,000 a
-/// frame in the street scene for 6,500 copies' spans.
-///
-/// Measured there (2560x1440, 4,600 draws, RTX 3090, run cr-ab-long of
-/// 2026-12-01, on and off in turn every 10 s, three phases each, twice
-/// over): 10,269 of the steps are left out a frame; the submitting thread's
-/// "finding what to ask" 0.667 -> 0.607 and 0.671 -> 0.610 ms a frame, its
-/// planning of the steps done on the card 0.565 -> 0.520 and 0.568 -> 0.514.
-/// The lists' own threads and the reset of the lists, which hold and let go
-/// a reference a step, were not measured. The frame is the card's there and
-/// did not move.
-///
-/// Why nothing is missed: a step left out names bytes that one run of steps
-/// recorded before it names, byte for byte (the run grows only by refreshes
-/// that touch it), with no step between them that writes title memory
-/// (`Deferred::title_written`) and none that gives that copy to shaders
-/// (`defer_gpu_write`). Every reader of the steps takes a refresh as "these
-/// bytes of this copy are read as the title had them at submission": the
-/// span of a copy, what is looked up against flights' writes, what is asked
-/// about and what is copied are all unions over the steps, and the union is
-/// the same without the step.
-fn refresh_within() -> bool {
-    crate::toggled!("VICTORY_REFRESH_WITHIN")
-}
-
-/// [`refresh_within`]: whether `[from, to)` of `copy` lies in the run of
-/// bytes `runs` holds for it, which is every byte of refreshes recorded;
-/// if not, the run takes it in where they touch, and begins anew with it
-/// where they do not.
-fn held_within(runs: &mut ByCopy<(usize, usize)>, copy: usize, from: usize, to: usize) -> bool {
-    match runs.entry(copy) {
-        std::collections::hash_map::Entry::Occupied(mut held) => {
-            let (a, b) = *held.get();
-            if a <= from && to <= b {
-                return true;
-            }
-            *held.get_mut() = if from <= b && a <= to { (a.min(from), b.max(to)) } else { (from, to) };
-        }
-        std::collections::hash_map::Entry::Vacant(place) => {
-            place.insert((from, to));
-        }
-    }
-    false
-}
-
-#[test]
-fn a_refresh_inside_the_run_recorded_is_left_out_and_no_other() {
-    let mut runs: ByCopy<(usize, usize)> = ByCopy::default();
-    // The first of a copy, and one inside it.
-    assert!(!held_within(&mut runs, 1, 100, 200));
-    assert!(held_within(&mut runs, 1, 100, 200));
-    assert!(held_within(&mut runs, 1, 120, 180));
-    // Past its end: recorded, and the run grows where they touch.
-    assert!(!held_within(&mut runs, 1, 150, 260));
-    assert!(held_within(&mut runs, 1, 100, 260));
-    assert!(!held_within(&mut runs, 1, 260, 300));
-    assert!(held_within(&mut runs, 1, 110, 300));
-    // Apart from it: recorded, and nothing between the two counts as held.
-    assert!(!held_within(&mut runs, 1, 400, 500));
-    assert!(!held_within(&mut runs, 1, 300, 400));
-    assert!(held_within(&mut runs, 1, 300, 500));
-    // (The run before the gap was let go: one of it is recorded again.)
-    assert!(!held_within(&mut runs, 1, 100, 200));
-    // Another copy has a run of its own.
-    assert!(!held_within(&mut runs, 2, 120, 180));
-    assert!(held_within(&mut runs, 2, 130, 140));
 }
 
 /// Whether the fills of a submission's upload memory are done together on

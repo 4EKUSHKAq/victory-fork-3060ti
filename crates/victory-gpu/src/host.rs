@@ -10343,6 +10343,13 @@ impl Host {
             }
             SPLIT[8].fetch_add(split.so_far(), Ordering::Relaxed);
             next("submit: asking the write watch");
+            // The view memory its lists refresh, guarded in one go
+            // (`crate::watch::guard_ahead`, `VICTORY_GUARD_BATCH`): the
+            // refreshes then find it published. Begun here on the thread
+            // kept for it, beside the asking (`VICTORY_GUARD_BESIDE`), and
+            // waited for when the asking is made; or made then, on this
+            // thread.
+            let beside = crate::watch::guard_ahead_begin(guarded_refreshes(runs));
             match asked_first {
                 // Begun beside the first steps: waited for here. Made again,
                 // whole, if flights were waited for or settled since (what
@@ -10361,6 +10368,7 @@ impl Host {
                 }
                 None => crate::watch::ask_once(&batch.ranges),
             }
+            beside.wait();
             split.part(0);
             next("submit: title bytes under flights' writes");
             // Behind flights: the title wrote memory that a flight's shaders
@@ -13276,6 +13284,23 @@ impl Drop for SubmissionTiming {
     }
 }
 
+/// The ranges `(start, end)` the steps of `runs` refresh of copies of view
+/// memory, which they guard ([`crate::shadow::Shadow::guarded_copy`]): what
+/// [`crate::watch::guard_ahead`] guards in one go.
+fn guarded_refreshes(runs: &[&HostList]) -> Vec<(usize, usize)> {
+    let mut out = Vec::new();
+    for list in runs {
+        for step in &list.deferred().copies {
+            if let Step::Refresh(shadow, at, len) = step
+                && shadow.guarded_copy()
+            {
+                out.push((*at, *at + *len));
+            }
+        }
+    }
+    out
+}
+
 /// Counts into [`SPLIT`], or [`SEND_SPLIT`].
 struct Split(std::cell::Cell<std::time::Instant>, &'static [std::sync::atomic::AtomicU64; 16]);
 
@@ -13417,6 +13442,15 @@ fn split_line(frames: f64) {
         s[1] / 1048576.0,
         s[2] / 1048576.0,
         s[3],
+    );
+    tracing::info!(
+        "guards made in one go by submissions per frame (VICTORY_GUARD_BATCH): {:.1} batches, {:.0} ranges, {:.0} blocks found written; \
+         {:.2} ms making them, the submitting thread waited {:.2} ms for those made beside its asking (VICTORY_GUARD_BESIDE)",
+        crate::watch::BATCHED[0].swap(0, Ordering::Relaxed) as f64 / frames,
+        crate::watch::BATCHED[1].swap(0, Ordering::Relaxed) as f64 / frames,
+        crate::watch::BATCHED[2].swap(0, Ordering::Relaxed) as f64 / frames,
+        crate::watch::BATCHED[3].swap(0, Ordering::Relaxed) as f64 / 1e6 / frames,
+        crate::watch::BATCHED[4].swap(0, Ordering::Relaxed) as f64 / 1e6 / frames,
     );
     tracing::info!(
         "the pass over the heap's views per frame: {:.1} ms looking at slots, {:.1} their copies' spans and refreshes, {:.1} textures; the \

@@ -68,7 +68,7 @@ param(
     [string]$Logs = '',
     # The title's dumped game folder, and optionally NVIDIA's Streamline folder (DLSS files).
     [string]$GameDir = 'C:\GTA6_Files',
-    [string]$StreamlineDir = '',
+    [string]$StreamlineDir = 'C:\GTA6_Port\streamline\bin\x64',
     [int]$Seconds = 750,
     [ValidateSet('off', 'quality', 'balanced', 'performance', 'dlaa')][string]$Dlss = 'quality',
     [ValidateSet('1080to1440', '1440')][string]$Res = '1080to1440',

@@ -69,7 +69,7 @@ param(
     [ValidateSet('off', 'quality', 'balanced', 'performance', 'dlaa')][string]$Dlss = 'quality',
     [ValidateSet('1080to1440', '1440')][string]$Res = '1080to1440',
     [string]$GameDir = 'C:\GTA6_Files',
-    [string]$StreamlineDir = '',
+    [string]$StreamlineDir = 'C:\GTA6_Port\streamline\bin\x64',
     [int]$ShotEverySec = 60,
     [switch]$NoActivate,
     [switch]$SyncOnly,

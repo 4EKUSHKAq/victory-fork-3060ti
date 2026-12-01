@@ -205,6 +205,10 @@ try {
     $settings.VICTORY_THIN_THREADS = '4'; $settings.VICTORY_UNDER_THREADS = '3'; $settings.VICTORY_LAND_THREADS = '2'
     $settings.VICTORY_FAULT_SPIN = '40'; $settings.VICTORY_PROCESS_MEMORY = '0'
     $settings.VICTORY_TITLE_AFFINITY = 'spread6'
+    # Round 35: the base's v2026.11.30.03 made VICTORY_SEND_BAR opt-in (its release notes only
+    # say the switch; before, a card of 8 GB or less had the sending copies on the card's queue
+    # by itself). Our measured profile had it on: named here so every run of the profile does.
+    $settings.VICTORY_SEND_BAR = '1'
     if ($Res -eq '1080to1440') { $settings.VICTORY_RENDER_1080P = '1' } else { $settings.VICTORY_NATIVE_1440P = '1' }
     if ($Dlss -ne 'off') {
         $settings.VICTORY_DLSS = '1'

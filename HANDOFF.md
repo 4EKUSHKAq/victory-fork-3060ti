@@ -3203,3 +3203,61 @@ v2026.11.30.01–.03 апстрим как раз влил пачку «стоп
    `draws`; контрольный прогон первым и последним (AGENTS п.16/18).
 5. Затем очередь: #3760 (`VICTORY_WATCH_UNLOCKED_PROTECT`), #3753 на сейвах v65, #4774/#4807/#4808,
    шейдерный раунд (`VICTORY_HOST_FLOAT` + Leila 0002/0004/0005/0008/0011/0013), #4667 и т.д. — по одному с A/B.
+
+### 60.7. Сборка релиза (01.12.2026)
+
+- `cargo build --release --locked -p victory` от `689e3d4e`: **7 мин 12 с**, exit 0, одно
+  предупреждение линкера (`linker_messages`, стороннее); лог — `audit\round34\merge-build.log` (вне git).
+- `target\release\victory.exe`: **17 007 104 Б**, 01.12.2026 20:55:46,
+  SHA-256 **`7DAF69F57269AF9E93B382955B1A02B5B0EF94ECDE6D4F1C55DDC85DD6D62C16`** — собран **до**
+  пересборки кэша шейдеров под #4320, т.е. это ещё не эталон для замеров (кэш обязателен).
+
+## §61. Раунд 35 (01.12.2026): уборка, сохранность сейвов, профиль 6C/12T + 8 ГБ после мержа
+
+### 61.1. Мерж и ветка (готово)
+
+- `689e3d4e` (мерж `5fabb46e` = v2026.11.30.03) уже в ветке; `git replace` снят ранее,
+  `git merge-base --is-ancestor nvidia/main HEAD` = **0**, `rev-list HEAD..nvidia/main` = **0**,
+  ветка `nvidia-3060ti` синхронизирована с `myfork` (`## nvidia-3060ti...myfork/nvidia-3060ti`).
+- Сборка — §60.7; пересборка кэша шейдеров и прогрев — 35.2.
+
+### 61.2. Сейвы игрока (снапшот v65) — сохранность
+
+- 15 живых файлов из `%LOCALAPPDATA%\victory\data\7952987A\saves` скопированы (`robocopy /MIR`, код 1)
+  в `C:\GTA6_Port\audit\round35\saves-v65-backup\`; список SHA-256 — `SHA256SUMS.txt` (15/15 совпали).
+- Правило раунда: после **каждого** запуска игры восстанавливать сейвы из снапшота и сверять по
+  SHA-256 (15/15); сверка обязательна до коммита.
+
+### 61.3. Уборка мусора на `C:`
+
+- Свободно на `C:`: **55,7 ГБ → 75,1 ГБ** (освобождено **21,0 ГБ**): `target\debug\incremental`
+  (−10 145 МБ), `target\debug\deps` (−5 245 МБ), `backup-before-whiplash` (−4 959 МБ),
+  `play-manual`/`play-manual-r26` (−159 МБ), старые прогоны `road\r25*`/`r26*` (20 каталогов, −1 004 МБ).
+- Не тронуты: `C:\GTA6_Files\`, живой кэш `cache\shaders`+`pipelines`+`images`, `shaders-r18-water32`,
+  `pipelines-main3060ti-archive`, `streamline\`, `GDKX_Ref\`, эталон `victory-r32-final-2AA933BE.exe`,
+  сейвы v65. Детали — `C:\GTA6_Port\audit\housekeeping-log.md` (вне git, п.19 AGENTS).
+
+### 61.4. Профильные параметры после мержа (проверено/восстановлено)
+
+- **spread6** — дефолт базы на 6C/12T (`kernel.rs::default_affinity`, гейт `spread_applies`), в скриптах
+  назван явно; **FAULT_SPIN=40** — в `run-road.ps1` и `launch-game.ps1` (как в R30).
+- **`VICTORY_SEND_BAR=1` на ≤8 ГБ** — база .30 сделала его opt-in (их `1a4c66ca`), у нас он был
+  авто-включён: восстановлен как наш профиль — `play.rs::our_small_rig_profile` (≤8 ГиБ → 1, F1/`--set`
+  всё равно перекрывают) + явно в обоих скриптах 3060ti. A/B on/off — в 35.2 первым делом.
+- **`VICTORY_THIN=0` на ≤12 LP** — в `play.rs` теперь дефолт для ≤12 логических процессоров
+  (раньше интерактив брал THIN=1 из SETTINGS базы; замерочный `run-road.ps1` уже был 0);
+  **пул текстур off на ≤8 ГиБ** — база `POOL_MEMORY` (8 ГиБ) + `VICTORY_TEXTURE_POOL=0`, как R22.
+- Тест нашего профиля: `play.rs::tests::our_profile_keeps_thin_off_on_six_cores_and_send_bar_on_for_eight_gigabytes`
+  (меню/`--set` выигрывают); `cargo check --workspace` = 0, тесты — см. 61.5.
+
+### 61.5. Проверки и следующий шаг
+
+- `cargo check --workspace` → **exit 0**; `cargo test --workspace -- --test-threads=1 --skip indirect:: --skip oracle_parity_` →
+  **все 17 тест-бинарей ok, 0 failed** (victory-shader lib 587 с — он и есть основная цена серийного прогона;
+  лог `audit\round35\test-r35-2.log`; exit-код job'а 1 — артефакт `NativeCommandError` от stderr cargo, не тестов).
+  Наш новый тест `our_profile_keeps_thin_off_on_six_cores_and_send_bar_on_for_eight_gigabytes` — ok;
+  `play_keeps_the_storag... a_plain_start_is_the_launchers` обновлён под профиль форка.
+- Дальше (35.2): пересборка кэша шейдеров (#4320, `victory shaders … --jobs 12`, ~3–4 мин) → прогрев
+  (выбросить) → **A/B `VICTORY_SEND_BAR` 1/0** на сейвах v65 (`world + 90..205 с`, p50/p99 и кадры >150 мс),
+  затем бесконечный цикл витков: разведка `git`/`gh` → порт с env-флагом → тесты → коммит/HANDOFF/push →
+  сборка → A/B → восстановление сейвов по SHA-256.

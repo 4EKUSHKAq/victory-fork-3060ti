@@ -155,9 +155,8 @@ $profile = @(
     # sleeping (RTX 3070 8 GB: +0.6 fps, three times fewer frames over 100 ms); the release
     # build's 5-second address-space walk is diagnostics-only now and named off for clarity.
     'VICTORY_FAULT_SPIN=40', 'VICTORY_PROCESS_MEMORY=0', 'VICTORY_TITLE_AFFINITY=spread6',
-    # Round 35: the base's v2026.11.30.03 made VICTORY_SEND_BAR opt-in; our measured profile has
-    # the sending copies on the card's queue on this 8 GB rig, as the layer chose before.
-    'VICTORY_SEND_BAR=1'
+    # Round 35: VICTORY_SEND_BAR stays off - the base's opt-in default; on this 8 GB card it was
+    # measured 143-189 ms a frame against 105-138 ms without it (HANDOFF 61.6).
 )
 # ROUND 26: F1-visible switches (FPS line, water light, thin, early depth, leave-out, port
 # constants, BVH builder) are NOT --set any more, although the R23 profile wants THIN=0,

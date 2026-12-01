@@ -610,7 +610,7 @@ fn settings(
     if card_memory.is_some_and(|m| m <= POOL_MEMORY) {
         set("VICTORY_TEXTURE_POOL", "0");
     }
-    our_small_rig_profile(&mut set, logical_processors(), card_memory);
+    our_small_rig_profile(&mut set, logical_processors());
     if !series_s {
         match res {
             "1440" => set("VICTORY_NATIVE_1440P", "1"),
@@ -750,16 +750,14 @@ fn pipeline_workers(threads: usize) -> u32 {
 
 /// This fork's profile over the base's, for the small rigs it is measured on (Rounds 22-30):
 /// on a CPU of 12 logical processors or fewer the lists stay on the title's own thread
-/// (`VICTORY_THIN=0`: the translated lists by our threads lost frames on the 6C/12T host), and
-/// on a card of 8 GB or less the sending copies go to the card's queue (`VICTORY_SEND_BAR=1`,
-/// the Xbox's memory separation; the upstream release made it opt-in, our measured profile has
-/// it on). The menu and `--set` are applied after this, so the player's choices still win.
-fn our_small_rig_profile(set: &mut impl FnMut(&str, &str), threads: usize, card_memory: Option<u64>) {
+/// (`VICTORY_THIN=0`: the translated lists by our threads lost frames on the 6C/12T host).
+/// The menu and `--set` are applied after this, so the player's choices still win.
+/// `VICTORY_SEND_BAR` was measured in Round 35 of the merged base: on the 8 GB card it pins
+/// the card's memory at 94 % (7 730-7 750 of 8 192 MB) and the arms ran 143-189 ms against
+/// 105-138 ms without it, so the base's opt-in default (off) is kept.
+fn our_small_rig_profile(set: &mut impl FnMut(&str, &str), threads: usize) {
     if threads <= 12 {
         set("VICTORY_THIN", "0");
-    }
-    if card_memory.is_some_and(|m| m <= POOL_MEMORY) {
-        set("VICTORY_SEND_BAR", "1");
     }
 }
 
@@ -2284,32 +2282,31 @@ VICTORY_MENU_S_RES=360
         assert_eq!(mine.get("VICTORY_UNDER_THREADS").map(String::as_str), Some("6"));
     }
 
-    /// Our profile over the base's: on a 6C/12T host the lists stay on the title's own thread,
-    /// and on a card of 8 GB or less the sending copies go to the card's queue; a bigger host or
-    /// card keeps the base's switches, and the menu's and `--set`'s values still win.
+    /// Our profile over the base's: on a 6C/12T host the lists stay on the title's own thread;
+    /// a bigger host keeps the base's switches, and the menu's and `--set`'s values still win.
+    /// `VICTORY_SEND_BAR` stays off, as the base has it: Round 35 measured it worse on this
+    /// 8 GB card (HANDOFF 61.6).
     #[test]
-    fn our_profile_keeps_thin_off_on_six_cores_and_send_bar_on_for_eight_gigabytes() {
+    fn our_profile_keeps_thin_off_on_six_cores() {
         let mut six = BTreeMap::new();
         six.insert("VICTORY_THIN".to_owned(), "1".to_owned());
         {
             let mut put = |k: &str, v: &str| drop(six.insert(k.to_owned(), v.to_owned()));
-            our_small_rig_profile(&mut put, 12, Some(7895 << 20));
+            our_small_rig_profile(&mut put, 12);
         }
         assert_eq!(six.get("VICTORY_THIN").map(String::as_str), Some("0"));
-        assert_eq!(six.get("VICTORY_SEND_BAR").map(String::as_str), Some("1"));
-        // 32 logical processors and a 24 GB card: the base's settings stand
+        assert!(!six.contains_key("VICTORY_SEND_BAR"));
+        // 32 logical processors: the base's settings stand
         let mut big = BTreeMap::new();
         {
             let mut put = |k: &str, v: &str| drop(big.insert(k.to_owned(), v.to_owned()));
-            our_small_rig_profile(&mut put, 32, Some(24 << 30));
+            our_small_rig_profile(&mut put, 32);
         }
         assert!(!big.contains_key("VICTORY_THIN"));
-        assert!(!big.contains_key("VICTORY_SEND_BAR"));
         // `--set` wins over the profile
         let mut o = options();
-        o.more = vec!["VICTORY_SEND_BAR=0".to_owned(), "VICTORY_THIN=1".to_owned()];
+        o.more = vec!["VICTORY_THIN=1".to_owned()];
         let (s, _) = settings(&o, &[], None, Some(8 << 30));
-        assert_eq!(s.get("VICTORY_SEND_BAR").map(String::as_str), Some("0"));
         assert_eq!(s.get("VICTORY_THIN").map(String::as_str), Some("1"));
     }
 

@@ -98,6 +98,9 @@ param(
     [string]$BakeTexturesMs = '',
     # Extra switches (VICTORY_X='1'), e.g. an 8 GB budget experiment.
     [hashtable]$More = @{},
+    # Round 35: extra switches as a string, 'VICTORY_X=Y;VICTORY_Z=W' (the -More hashtable
+    # cannot be passed through `powershell -File` from a parent shell: it arrives as a string).
+    [string]$Set = '',
     # The budget arms of an A/B: '' keeps the base's own policy (resource.rs
     # line_for = budget - max(768 MiB, 5 %), a flat 3,072 MB kept for render
     # targets, room_percent 90). '92' with -TargetsRoomMb 0 is PR #168's arm
@@ -205,10 +208,9 @@ try {
     $settings.VICTORY_THIN_THREADS = '4'; $settings.VICTORY_UNDER_THREADS = '3'; $settings.VICTORY_LAND_THREADS = '2'
     $settings.VICTORY_FAULT_SPIN = '40'; $settings.VICTORY_PROCESS_MEMORY = '0'
     $settings.VICTORY_TITLE_AFFINITY = 'spread6'
-    # Round 35: the base's v2026.11.30.03 made VICTORY_SEND_BAR opt-in (its release notes only
-    # say the switch; before, a card of 8 GB or less had the sending copies on the card's queue
-    # by itself). Our measured profile had it on: named here so every run of the profile does.
-    $settings.VICTORY_SEND_BAR = '1'
+    # Round 35 measured VICTORY_SEND_BAR=1 on the merged base: 143-189 ms a frame against 105-138
+    # ms with it off, the card's memory pinned at 7 730-7 750 of 8 192 MB (HANDOFF 61.6). The base's
+    # opt-in default (off) stays; -Set 'VICTORY_SEND_BAR=1' brings the old arm back for an A/B.
     if ($Res -eq '1080to1440') { $settings.VICTORY_RENDER_1080P = '1' } else { $settings.VICTORY_NATIVE_1440P = '1' }
     if ($Dlss -ne 'off') {
         $settings.VICTORY_DLSS = '1'
@@ -216,6 +218,12 @@ try {
         if ($StreamlineDir -ne '') { $settings.VICTORY_STREAMLINE_DIR = $StreamlineDir }
     }
     foreach ($k in $More.Keys) { $settings[$k] = $More[$k] }
+    if ($Set -ne '') {
+        foreach ($kv in ($Set -split '[; ]+' | Where-Object { $_ -ne '' })) {
+            $k, $v = $kv.Split('=', 2)
+            $settings[$k.Trim()] = $v.Trim()
+        }
+    }
     if ($TextureRoomPercent -ne '') { $settings.VICTORY_TEXTURE_ROOM_PERCENT = $TextureRoomPercent }
     if ($TargetsRoomMb -ne '') { $settings.VICTORY_CARD_ROOM_FOR_TARGETS_MB = $TargetsRoomMb }
     if ($Plain) {
@@ -301,7 +309,7 @@ $runArgs = @('run', $gameExe, '--console', 'series-x', '--execute')
         -RedirectStandardOutput "$Logs\out.log" -RedirectStandardError "$Logs\err.log" -PassThru
     $p.Id | Set-Content "$Logs\pid.txt"
     Log "victory pid=$($p.Id) launched dlss=$Dlss res=$Res seconds=$Seconds tag='$Tag'"
-    Log "keys='$Keys' more=$(($More.GetEnumerator() | ForEach-Object { "$($_.Key)=$($_.Value)" }) -join ' ')"
+    Log "keys='$Keys' more=$(($More.GetEnumerator() | ForEach-Object { "$($_.Key)=$($_.Value)" }) -join ' ') set='$Set'"
 
     for ($i = 0; $i -lt 300; $i++) {
         Start-Sleep -Milliseconds 400
@@ -363,7 +371,11 @@ $runArgs = @('run', $gameExe, '--console', 'series-x', '--execute')
 
     if (-not $p.HasExited) {
         $ok = $p.CloseMainWindow(); Log "CloseMainWindow -> $ok"
-        for ($i = 0; $i -lt 15; $i++) { Start-Sleep -Seconds 1; if ($p.HasExited) { break } }
+        # Round 35: a run whose pipeline book was rebuilt takes a while to write it out (the
+        # first run after a translator change compiles over a thousand pipelines); 15 s was
+        # not enough and the kill lost the book, so every run after a cold one paid the
+        # compile storm again. Wait up to two minutes for the clean exit that saves it.
+        for ($i = 0; $i -lt 120; $i++) { Start-Sleep -Seconds 1; if ($p.HasExited) { break } }
         if (-not $p.HasExited) { Log 'still alive after CloseMainWindow; killing'; $p.Kill(); Start-Sleep -Seconds 3 }
         else { Log 'exited cleanly' }
     }

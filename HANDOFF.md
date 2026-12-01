@@ -1,7 +1,7 @@
 # HANDOFF — текущее состояние работ
 
 Обновлено: 2026-12-01 (Asia/Yekaterinburg).
-Ветка: **`nvidia-3060ti`** @ `27b90fca` (база — `trustno1-coder/VIctory-NVIDIA` `origin/main` `41adb551`, см. §57–§58).
+Ветка: **`nvidia-3060ti`** @ `4a030010` (база — `trustno1-coder/VIctory-NVIDIA` `origin/main` `41adb551` = v2026.11.29.05; апстрим уже на `5fabb46e` = v2026.11.30.03, см. §57–§59).
 Раунд 10 закончен: `540d9c9`, 669 passed, отчёт — §33.
 **§1–§28 (раунды 1–6: окружение, команды, старые замеры) — в [HANDOFF-archive.md](HANDOFF-archive.md).** Ниже только §29+.
 
@@ -2988,3 +2988,117 @@ grids whole, +22/−3). `foxhound #83` (backoff хэш-обхода тексту
   прогоны коммитят **24,4–24,9 ГБ** (половина) — этот отказ не наш, повторять их сценарий не нужно.
 - Итог: из Whiplash портировать нечего; их же замер на нашей карте (3,3–5 fps) согласуется с тем, что ветка
   dev под 16+ ГБ Ada. Следующим шагом остаётся `#3760` — он новее и точнее по цели (GUARDS/refresh).
+
+## §59. Раунд 34 — чек всех звёзд профиля (01.12.2026)
+
+### 59.1. Снимок
+
+- Звёзд у пользователя **7**: `trustno1-coder/VIctory-NVIDIA`, `readmet3xt-lab/foxhound`, `srmooon/sixmoon`,
+  `xcl-dev/xcl`, `zortos293/XSEmu`, `ProjectLeonida/mandy` и новый **`tshadofr/Leila`** (добавлен 01.12).
+- Метод: только `gh`/API, read-only; окно — 30.11 09:00Z … 01.12 10:50Z. Ничего не фетчилось, не собиралось,
+  не запускалось. Полный разбор — `audit\round34\stars-scan-2026-12-01.md`.
+
+### 59.2. `trustno1-coder/VIctory-NVIDIA` (наша база): +79 коммитов, 3 релиза
+
+- Наш base `41adb551` = **v2026.11.29.05**; у них уже **v2026.11.30.01 → .02 → .03**, HEAD 01.12 02:44Z =
+  **`5fabb46e`**. Между нами **79 коммитов**.
+- **v2026.11.30.03 — hotfix статера.** В `.02` чистка старого кэша удаляла и `known-pipelines.bin`
+  (список пайплайнов титула) из `%LOCALAPPDATA%\victory\cache\pipelines`; preload оставался без списка,
+  все PSO собирались в игре, draws ждали → «статер, очень низкий fps». Исправление: удаляются только файлы
+  старой версии (#4231), preload идёт при FG on/off на первом старте версии (#4176). Их замер (5070, Series X
+  native 1440p): список 83 556 пайплайнов, preload собрал 1 853 за 125 с, следующий старт 15–18 fps.
+- Ключевые коммиты окна: `075750a4` play-дефолты **без #3838 copy-back classes** (ломались головы) и без
+  `COMPILE_MEMORY=0` (#4017) → **#3838 снят с наших кандидатов**; `1de7f34f` slot eviction (динамические слоты
+  всё ещё блокируют); `9c2fd42f` draws ждут свой пайплайн (`VICTORY_PIPELINE_WAIT_ALL`), heap-pass окна
+  считаются занятыми; `550bcec5` native 2560×1440 на любом мониторе; `9e405ccb` 512 МБ ниже 4 ГиБ под
+  32-битные резервации титула; `ba69a9b6` port constants off (in-place по шине: 3 fps); `bc8eb697` SSE4a off.
+  Влиты #3994 (send trim помнит недавние кадры), #2585, #4223, #4296, #4474 и **#4320 `fix/lds-wave32-rar-
+  coalescing` → `victory-shader`** (значит мерж требует пересборки кэша шейдеров).
+- Открытые PR-кандидаты под наши бакеты: **#4837** (FastTls/lock-free `keep_ref`/O(1) `SAME_ENTRIES`/
+  `MISS_GAPS`/8 MiB list stack), **#4835** (референс: что сняло 34 → 25–26 мс на 5080), **#4774** (refreshes:
+  no-op спаны до очереди, чистые — до per-span лока), **#4807/#4808** (refresh далёких диапазонов / по строкам
+  layout-блоков), **#4757** (submit: fills по байтам, журнал пропускает перезаписи), **#4682** (дедуп+парал.
+  лендинг read-back), **#4677** (hash-буфер один раз за запись, SRV в COPY_DEST), **#4653** (write watch:
+  только линии, записанные с прошлого вопроса), **#4667** (`VICTORY_TABLE_COPY`: decal-таблицы до списка —
+  статер), **#4654** (SUBMIT_SPLIT/OFF_LINE/UPLOAD_AHEAD в дефолт), #4815 (learned pages/late fills/send free
+  first), #4813 (alias R32↔RGB9E5), #4817 (first-touch копии вне write-локов), #4744 (один снимок DXGI),
+  #4737 (пул 16 МиБ блоков на ≤32 ГиБ хостах), #4674 (copy-back «водных» видов).
+
+### 59.3. `readmet3xt-lab/foxhound`: релиз скачан
+
+- **v0.8.2** — `foxhound-windows-x64.zip`, **4 517 431 Б**, SHA-256 `CEF02B7C…908B72EE` (последний релиз,
+  30.11 08:00Z). Внутри: `Foxhound.exe` 95 232 Б, `victory.exe` 10 883 072 Б, `README.txt`, `LICENSE`.
+  Скачан и распакован вне репозитория; **не запускался** (AGENTS п.8). Их README: Series X 1440p — только
+  с 12 ГБ VRAM, меньше → Series S; DLSS требует Streamline отдельно; тест на 4070 SUPER 12 ГБ.
+- Новое в v0.8.2: **`VICTORY_HOST_FLOAT`** — max/min/med3/«0 × x» переводятся в инструкции карты бит-в-бит:
+  GPU-работа −8–10 мс у карт у предела памяти (8/12 ГБ), volumetric 5,0 → 1,2 мс, tiled 4,1 → 0,2 мс →
+  **кандидат в шейдерный раунд**; CPU: следующий сабмит готовится пока идёт отправка, write watch спрашивается
+  рядом с первыми шагами, гард памяти сабмита одним заходом (PR #80, Grein) — **on by default**.
+- PR окна: **#290** «Experimental 8 GiB profile and plan for stable rendering» (draft; чёрный старт и мерцание
+  ещё открыты; title memory на sparse-файле ≤8 ГиБ opt-in; логи причин отсутствующего пайплайна), **#291**
+  (overlap `guard_ahead` с card_steps + дедуп copy-span), #287 (дедуп blind-хэшей в кадре), #283
+  (`VICTORY_GPU_OWNED` ленивый readback), #277 (commit, который могут отдать page-файлы), #276 (`ROOM_REAL`),
+  #266 (hardware-perf профили).
+
+### 59.4. `tshadofr/Leila` (новый репо): лаунчер + 32 патча поверх нашей базы
+
+- Что это: **GPL-3.0**, «GTA 6 on PC with one click» — Tauri/TypeScript-лаунчер (227★, создан 28.11,
+  последний push 30.11 15:31Z, релиз только **v1.0.0** 29.11: `leila.exe` 49 740 288 Б,
+  digest `c79e0264…02190b08`). Движок не свой: `engine/BASE` = VIctory-NVIDIA **`93008750`** (28.11 18:00Z),
+  поверх — **32 patch-файла** в `engine/patches` (git format-patch; в каждом сообщении «что и почему» + замеры);
+  `engine\build.ps1` клонирует базу, применяет патчи по порядку, собирает engine; лаунчер — Tauri.
+- **Дельта базы:** `93008750` — предок нашего `41adb551`, между ними **1 720 коммитов**. Поэтому патчи прямо
+  не встают на нашу базу, а часть уже влита апстримом — брать только идеи/диффы точечно.
+- Их замеры (RTX 2060 SUPER 8 ГБ, i5-14400F, 16 ГБ RAM): **8–15 fps**. Из сообщений патчей: refreshes
+  **28,0 мс из 94,7 мс** submitting-потока, **6 654 из 7 608** проверок известны как «ничего не копируют»
+  (0007); **6 516 из 7 593** refreshes на кадр копируют ничего и выкидываются до write watch (0030);
+  preload собирал **83 557** пайплайнов (часы компиляций) → только `early-pipelines.txt` (1 914) (0014);
+  sweep каждые 15 с вместо 1,5 с: кадры 36–82 мс, p99 60 → 39 мс (0007); trim working set при <8 ГиБ
+  доступной RAM (0012); pipeline library хранит пайплайны с primed-сэмплерами (0006; замер: фильтр
+  0,3855→0,3899 против nearest 0,3750).
+- Под наши бакеты: **0007** (refreshes батчем + sweep 15 с + commit growth), **0030** (no-op refreshes до
+  write watch), **0029** (write watch clean-check словами, не блоками), **0028** (карточные dirty-страницы
+  батчами, лендинг бинарным поиском), **0026/0027** (AVX2-сравнения copy-back/refresh), **0012** (trim при
+  нехватке RAM), **0014** (preload только дро-пайплайнов), **0006** (pipeline library при primed-сэмплерах),
+  **0001** (`VICTORY_TITLE_WATCHDOG=0`: миссии не завершаются при низком fps), **0022** (нет зелёных/чёрных
+  текстур на 8 ГБ: `descriptor/host.rs` + `resource.rs`), **0011/0013** (shader: legacy multiply-add как
+  RDNA 2, HDR clamp NaN), **0002/0004/0005/0008** (shader: вода/свет, 64-thread LDS, paired wave64 последней
+  попыткой), **0021/0023/0024/0025** (визуал: свет зеркал, NaN в stand-in'ах).
+- **Что уже есть в нашей базе (проверено grep’ом):** `VICTORY_TITLE_WATCHDOG`, `VICTORY_COMMIT_GROWTH`,
+  `early-pipelines`, `primed` (`pipeline/library.rs`), `EmptyWorkingSet` (`resource.rs`), `flush_sift`/
+  `refresh_front`/«known to copy nothing» (`host.rs`) — т.е. 0007/0012/0014/0030 (и, вероятно, 0006)
+  апстрим уже влил; у нас их нет только как «патчей Leila».
+- Чего у нас нет точно: `VICTORY_TRIM_BELOW_MB` (есть только общий trim), `VICTORY_LIBRARY_PRIMED`,
+  `VICTORY_HOST_FLOAT`, `VICTORY_GPU_OWNED`; остальное сверять диффом перед портом.
+- Лицензия GPL-3.0 совместима с базой (engine GPL-3.0); каждый порт — с provenance-нотой
+  (Leila patch N, автор tshado, поверх `93008750`), как требует AGENTS п.8.
+- Их открытые issues (для сведения): #1 crash через ~2 мин в `amdxc64.dll` (AMD-путь, не наш), #2 DLSS FG
+  на RTX 30 (у нас NO-GO), #3 «multiple issues», #5 install dir. Нового про наш путь нет.
+
+### 59.5. Остальные звёзды (кратко)
+
+- **ProjectLeonida/mandy** (3 955★; Python + свой d3d12-рантайм, префикс `LEONIDA_`, PR #2xxx — не наш код,
+  только идеи): #2802 хэш памяти текстуры раундами AES **23,6 → 108–139 ГБ/с**; влиты AVX2-merge теней #2699,
+  changed-records #2689, texback reuse #2696; инструменты замеров #2782 game gate, #2804 ABBA,
+  #2812/#2813 memory stop/series. Открытые идеи: #2850 одинаковые CB-байты раз, #2852 page-writes в каждый
+  heap, #2857 мьютекс пула при росте, #2764 lock-free публикация view.
+- **zortos293/XSEmu**: Core v2 на нашей базе, #155 пин **v2026.11.30.03**; влито 20+ core-v2 PR (#136
+  presented frame never waits for compile, #139/#149 ladder/eviction/budget по умолчанию, #146 draw order /
+  early pipelines). Подтверждает приоритет обновления базы.
+- **srmooon/sixmoon** (21★): 5 релизов 1.0→1.1.4 за сутки (дистрибутив); их перф-коммиты — порты из
+  VIctory-NVIDIA (`ca21195` port guard, write watch first+ahead) → брать из первоисточника.
+- **xcl-dev/xcl** (GPL-2.0, только идеи/цифры): #3514 переиспользование command objects/readback буферов
+  текстурных выгрузок, #3546 heap-план по commit, #3482 сравнение страниц mapping'а перед upload,
+  wave32/wave64-фиксы (#3535, #3563/#3562/#3561), #3528 split ExecuteIndirect.
+
+### 59.6. Следующий шаг
+
+1. **Обновить базу до v2026.11.30.03**: `git fetch nvidia` + `git merge nvidia/main` (AGENTS п.11), сборка,
+   пересборка кэша шейдеров (в окне есть `victory-shader` — #4320), прогревочный прогон, затем парный A/B
+   по §18. Закрывает hotfix `known-pipelines` и отмену #3838-дефолтов.
+2. После мержа — перемер `#3753` на текущих сейвах (v65) и парные A/B на фиксированной сцене.
+3. Шейдерный раунд: `VICTORY_HOST_FLOAT` (foxhound v0.8.2) + заявки Leila 0002/0004/0005/0008/0011/0013 —
+   один раз кэш шейдеров.
+4. CPU-порты из апстрим-очереди (#4774/#4807/#4808, #4757, #4682, #4653, #4677, #4667) — по одному с A/B.
+5. Leila — как источник диффов: перед портом сверить 0022/0025/0006 и `VICTORY_LIBRARY_PRIMED` с нашим
+   текущим кодом; их `leila.exe`, как и любой чужой exe, не запускать (AGENTS п.8).

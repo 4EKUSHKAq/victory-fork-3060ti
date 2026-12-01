@@ -92,6 +92,8 @@ param(
     [switch]$NoDueIndex,
     [switch]$Thin,
     [switch]$WaterLightOn,
+    # Round 35: `VICTORY_TEXTURE_POOL=1` back for an A/B (the profile has it off on 8 GB, HANDOFF 61.18).
+    [switch]$PoolOn,
     # VICTORY_BAKE_TEXTURES_MS: 1500 restores the old synchronous full-heap pass
     # before decoration bakes (PR #423 is on by default in the code: 0 when
     # VICTORY_BAKE_SOURCES is on, which it is).
@@ -211,6 +213,11 @@ try {
     # Round 35 measured VICTORY_SEND_BAR=1 on the merged base: 143-189 ms a frame against 105-138
     # ms with it off, the card's memory pinned at 7 730-7 750 of 8 192 MB (HANDOFF 61.6). The base's
     # opt-in default (off) stays; -Set 'VICTORY_SEND_BAR=1' brings the old arm back for an A/B.
+    # Round 35 (AGENTS 13, and play.rs's POOL_MEMORY on 8 GB cards): the texture pool off. A/B in
+    # HANDOFF 61.18: p50 84,2 (pool on) against 84,7 ms (off) - the same within the noise - but the
+    # peak on the card falls from 7 747-7 829 to 7 073 of 8 192 MiB, which is the headroom this
+    # profile wants. -PoolOn brings 1 back for an A/B.
+    $settings.VICTORY_TEXTURE_POOL = '0'
     if ($Res -eq '1080to1440') { $settings.VICTORY_RENDER_1080P = '1' } else { $settings.VICTORY_NATIVE_1440P = '1' }
     if ($Dlss -ne 'off') {
         $settings.VICTORY_DLSS = '1'
@@ -243,6 +250,7 @@ try {
     }
     if ($Thin) { $settings.VICTORY_THIN = '1' }
     if ($WaterLightOn) { $settings.VICTORY_WATER_LIGHT = '1' }
+    if ($PoolOn) { $settings.VICTORY_TEXTURE_POOL = '1' }
     if ($BakeTexturesMs -ne '') { $settings.VICTORY_BAKE_TEXTURES_MS = $BakeTexturesMs }
     if ($Keys -ne '') { $settings.VICTORY_KEYS = $Keys }
     foreach ($k in $settings.Keys) { Set-Item "Env:$k" $settings[$k] }
@@ -299,7 +307,7 @@ public static class WinR21 {
     if ($Tag -eq '') { $Tag = "r23 dlss=$Dlss res=$Res seconds=$Seconds window=$WindowFrom-$Seconds driver=$driver" }
     $Tag | Set-Content "$Logs\tag.txt"
     Log "driver: $driver"
-    Log "profile: thin=$($settings.VICTORY_THIN) water=$($settings.VICTORY_WATER_LIGHT) catchup=$($settings.VICTORY_TEXTURE_CATCHUP) stage_ms=$($settings.VICTORY_TEXTURE_STAGE_MS) due_index=$($settings.VICTORY_DUE_INDEX) memstack=$($settings.VICTORY_SLOT_EVICT)/$($settings.VICTORY_ALLOCATOR_TRIM)/$($settings.VICTORY_BUDGET_PACK) schedule=$($settings.VICTORY_TEXSPK_PASS_MS)/$($settings.VICTORY_PASSES_HOT)/$($settings.VICTORY_HELPER_PRIORITY)"
+    Log "profile: thin=$($settings.VICTORY_THIN) pool=$($settings.VICTORY_TEXTURE_POOL) water=$($settings.VICTORY_WATER_LIGHT) catchup=$($settings.VICTORY_TEXTURE_CATCHUP) stage_ms=$($settings.VICTORY_TEXTURE_STAGE_MS) due_index=$($settings.VICTORY_DUE_INDEX) memstack=$($settings.VICTORY_SLOT_EVICT)/$($settings.VICTORY_ALLOCATOR_TRIM)/$($settings.VICTORY_BUDGET_PACK) schedule=$($settings.VICTORY_TEXSPK_PASS_MS)/$($settings.VICTORY_PASSES_HOT)/$($settings.VICTORY_HELPER_PRIORITY)"
 
     $start = Get-Date
     $start.ToString('HH:mm:ss') | Set-Content "$Logs\started.txt"

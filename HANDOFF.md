@@ -3312,3 +3312,21 @@ v2026.11.30.01–.03 апстрим как раз влил пачку «стоп
   host.rs +89 / watch.rs +38, ровно на базе `5fabb46e`) — меньше refreshes, меньше copy-back и работа
   submitting-потока (наш `preparing` 46–76 мс). Далее #4876 (guard batch/beside), #4807/#4808 (частичные
   refresh), #4926 (shadow snapshot по 64 КиБ).
+
+### 61.8. Цикл 35.3 (порт PR #4877: `VICTORY_REFRESH_WITHIN` + `VICTORY_ONCE_GAP_KB`)
+
+- **Источник/provenance:** `trustno1-coder/VIctory-NVIDIA`, PR **#4877**, коммит **`37562c20`** (автор Kenzi,
+  01.12.2026), ровно на нашей базе `5fabb46e` — cherry-pick без конфликтов: `dd05ca53` (2 файла, +127/−1:
+  `crates/victory-gpu/src/host.rs`, `crates/victory-gpu/src/watch.rs`).
+- **Что делает:** 1) лист не делает шагом refresh, чьи байты уже названы одним прогоном refresh'ей с
+  последнего копирования тайтла (экономит шаги submitting-потока: их замер — 10 269 из ~23 000 шагов
+  выброшено, «finding what to ask» 0,667→0,607 мс, планирование шагов 0,565→0,520 мс/кадр);
+  2) одно общее «asking» write-watch в сабмишене склеивает диапазоны через **2 МиБ** вместо 8 (замер:
+  305 askings на 1 101 МБ вместо 240 на 1 376, «asking the write watch» 4,30→3,80 мс). Откат:
+  `VICTORY_REFRESH_WITHIN=0`, `VICTORY_ONCE_GAP_KB=8192`. Транслятор/кэш шейдеров не затронуты.
+- **Проверки:** `cargo check --workspace` = 0; тесты серийно — лог `audit\round35\test-r35-4.log`;
+  сборка с правкой — `audit\round35\build-r35-2.log` (SHA-256 exe — в 61.9).
+- **A/B план (35.4):** та же сцена v65 (`world+90..205 с`), арма A = дефолт PR (on, gap 2 МиБ);
+  арма B = `-Set 'VICTORY_REFRESH_WITHIN=0;VICTORY_ONCE_GAP_KB=8192'`; библиотека PSO уже тёплая
+  (после догрева до ~4 000 loaded). Смотреть p50/p99, >150 мс, `preparing: copies/back`, «asking» в
+  preparing-строке; при <5 % считать недоказанным и оставить дефолт upstream.

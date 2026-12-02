@@ -3760,3 +3760,38 @@ v2026.11.30.01–.03 апстрим как раз влил пачку «стоп
 
 - Единственный критерий цели, который я не могу проверить сам, — **остаток баланса ~1 ¥** (баланс
   виден только в GUI пользователя). Всё остальное из цели раунда 35 выполнено и подтверждено выше.
+
+## §63. Новый источник (02.12): `zivyn/codec-d--cool_fox` — живой форк VIctory с perf-ветками
+
+### 63.1. Разведка
+
+- **Репозиторий:** `zivyn/codec-d--cool_fox`, **GPL-3.0**, описание «Private working copy of a VIctory
+  fork», `main` обновлён **01.12.2026 21:41**, очень активен: серия `integ/validation-*` (до #61),
+  ветки `perf/cpu3`, `perf/cpu5`, `perf/card-propagate`, `perf/land-merge`, `perf/fence3`,
+  `perf/clane1`, `fix/vgrow2` и др. Взят как временный ref: `git fetch https://github.com/zivyn/codec-d--cool_fox.git main:refs/tmp/coolfox-main`
+  (ref локальный, в `myfork` не уходит).
+- **Дерево сильнее расходится с нашим:** у них есть `crates/victory-gpu/src/host/trim.rs`, `room.rs`
+  (VRAM3B/VGROW1/integ-серии) — у нас этих файлов нет, их baseline моложе. Крупные бэкпорты (VRAM_TRIM/
+  VRAM_RELIEF — «долгая сессия стояла на 7,2–7,3 ГБ при бюджете 7,19 и DLSS отвечал из VRAM») пока
+  нереальны без их дерева; берём точечные правки.
+- **Кандидаты (из `docs/switches.md`/`docs/ab-switches.md` их дерева):**
+  1. `VICTORY_LAND_AHEAD` (perf/land-merge `fbd0e78ea`, коммит `0cebec87`): merge приземления просит
+     байты заранее (1 КиБ вперёд в трёх потоках + голова следующего куска) — **bit-exact, меньше
+     промахов**, у них **включено по умолчанию**. У нас `land.rs` есть, `safecopy.rs` есть — можно
+     перенести саму идею (prefetch) вручную, гейт `VICTORY_LAND_AHEAD`, тесты kernel-в-kernel.
+  2. `VICTORY_STATE_FILTER` (не говорить хосту состояние, которое у него уже есть) и `VICTORY_WAIT_NICE`
+     (мягкие ожидания заголовка) — идеи под CPU-bound, перенос сложнее (иная архитектура списков).
+  3. `VICTORY_FAULT_AROUND`/`VICTORY_ALIAS_BATCH` (батчинг guard-ов при fault) — рядом с нашим
+     откаченным #4876, но реализация иная (см. их docs/ab-switches.md).
+  4. `VICTORY_FENCE_EARLY` адаптивный (у них mode 3) — сверить с нашими режимами.
+  5. `VICTORY_VRAM_TRIM`/`VICTORY_VRAM_RELIEF` — цель для 8 ГБ, но нужен их VRAM3B/VGROW1 baseline.
+- **Лимит `VICTORY_FAULT_SPIN`:** у них до **1000 мкс**, у нас код режет по 200. Проверили 200 мкс на нашей
+  сцене: p50 **91,4 против 83,7 мс (+9,2 %)** — на 6C/12T длинный спин отнимает ядра у заголовка,
+  **40 мкс остаётся** оптимальным.
+
+### 63.2. План следующего круга
+
+1. Порт `VICTORY_LAND_AHEAD` (prefetch в приземлении) в наш `land.rs`/`safecopy.rs`: env-гейт, тест
+   ядра против обычного цикла (байты те же), затем A/B на v65 (ожидание — меньше промахов, кадр/`landing`).
+2. Если идея переносится чисто — следующая `VICTORY_STATE_FILTER`-подобная (пропуск повторов состояния).
+3. Держать `refs/tmp/coolfox-main` как источник; provenance-ноты — в коммитах.

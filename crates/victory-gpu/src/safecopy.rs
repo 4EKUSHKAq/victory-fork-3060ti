@@ -178,66 +178,6 @@ std::arch::global_asm!(
     "mov qword ptr [rax + 8], r11",
     "mov rax, r9",
     "ret",
-    // The same loop, asking for the bytes it will want a little ahead of itself
-    // (`VICTORY_LAND_AHEAD`; the idea of zivyn/codec-d--cool_fox `0cebec87`, PR-less
-    // work of theirs / perf/land-merge, GPL-3.0): a piece lands one page at a
-    // time, the hardware's prefetch stops at each page's end, and every page
-    // began with a miss on each of the three streams (the card's bytes, the
-    // copy's, title memory). The bytes it leaves are the same, and the counts.
-    ".globl victory_safe_merge_ahead",
-    ".globl victory_safe_merge_ahead_at",
-    ".globl victory_safe_merge_ahead_after",
-    ".globl victory_safe_merge_ahead_failed",
-    "victory_safe_merge_ahead:",
-    "xor r10d, r10d",
-    "xor r11d, r11d",
-    "test r9, r9",
-    "jz 6f",
-    "vpcmpeqd ymm5, ymm5, ymm5",
-    "2:",
-    "prefetcht0 byte ptr [rdx + 1024]",
-    "prefetcht0 byte ptr [r8 + 1024]",
-    "vmovdqu ymm0, ymmword ptr [rdx]",
-    "vpcmpeqb ymm1, ymm0, ymmword ptr [r8]",
-    "vpmovmskb eax, ymm1",
-    "cmp eax, -1",
-    "je 5f",
-    "prefetcht0 byte ptr [rcx + 1024]",
-    "victory_safe_merge_ahead_at:",
-    "vmovdqu ymm2, ymmword ptr [rcx]",
-    "vpblendvb ymm3, ymm0, ymm2, ymm1",
-    "vpcmpeqd ymm4, ymm3, ymm2",
-    "vmovmskps eax, ymm4",
-    "xor eax, 255",
-    "jz 4f",
-    "cmp eax, 255",
-    "je 3f",
-    "vpxor ymm4, ymm4, ymm5",
-    "vpmaskmovd ymmword ptr [rcx], ymm4, ymm3",
-    "jmp 7f",
-    "3:",
-    "vmovdqu ymmword ptr [rcx], ymm3",
-    "victory_safe_merge_ahead_after:",
-    "7:",
-    "popcnt eax, eax",
-    "add r11, rax",
-    "4:",
-    "inc r10",
-    "vmovdqu ymmword ptr [r8], ymm0",
-    "5:",
-    "add rcx, 32",
-    "add rdx, 32",
-    "add r8, 32",
-    "dec r9",
-    "jnz 2b",
-    "6:",
-    "victory_safe_merge_ahead_failed:",
-    "vzeroupper",
-    "mov rax, qword ptr [rsp + 40]",
-    "mov qword ptr [rax], r10",
-    "mov qword ptr [rax + 8], r11",
-    "mov rax, r9",
-    "ret",
     ".globl victory_safe_changed",
     ".globl victory_safe_changed_at",
     ".globl victory_safe_changed_after",
@@ -290,10 +230,6 @@ unsafe extern "system" {
     fn victory_safe_merge_at();
     fn victory_safe_merge_after();
     fn victory_safe_merge_failed();
-    fn victory_safe_merge_ahead(title: *mut u8, now: *const u8, held: *mut u8, blocks: usize, counts: *mut [u64; 2]) -> usize;
-    fn victory_safe_merge_ahead_at();
-    fn victory_safe_merge_ahead_after();
-    fn victory_safe_merge_ahead_failed();
     fn victory_safe_changed(title: *const u8, seen: *mut u8, records: usize, bits: *mut u64) -> u32;
     fn victory_safe_changed_at();
     fn victory_safe_changed_after();
@@ -328,31 +264,6 @@ pub(crate) struct Merged {
     pub(crate) there: bool,
 }
 
-/// What the loop over whole blocks of 32 bytes is: [`victory_safe_merge`], or the same loop
-/// asking for the bytes it will want ahead of itself.
-pub(crate) type Kernel = unsafe extern "system" fn(*mut u8, *const u8, *mut u8, usize, *mut [u64; 2]) -> usize;
-
-/// The kernels, by name, the first the loop as it was: the test compares them.
-pub(crate) fn kernels() -> [(&'static str, Kernel); 2] {
-    [("plain", victory_safe_merge), ("ahead 1 KiB", victory_safe_merge_ahead)]
-}
-
-/// Whether the merge asks for its bytes ahead of itself (`VICTORY_LAND_AHEAD`, on unless `0`).
-///
-/// The idea is zivyn/codec-d--cool_fox's (GPL-3.0 as this): its `0cebec87`, the merge kernel
-/// of their perf/land-merge. A piece lands one page at a time and the hardware's prefetch
-/// stops at each page's end, so every page began with a miss on each of the three streams
-/// (the card's bytes, the copy's, title memory). Read once, like the kernel choice.
-fn ahead() -> bool {
-    std::env::var_os("VICTORY_LAND_AHEAD").is_none_or(|v| v != "0")
-}
-
-/// The kernel [`merge`] runs now.
-fn kernel() -> Kernel {
-    static AHEAD: OnceLock<bool> = OnceLock::new();
-    if *AHEAD.get_or_init(ahead) { victory_safe_merge_ahead } else { victory_safe_merge }
-}
-
 /// What shaders wrote goes into title memory: every byte of `now` that
 /// differs from the one in `held` goes to `title` and into `held`, every
 /// other byte of both stays as it is. Title memory is read 32 bytes at a
@@ -370,7 +281,6 @@ fn kernel() -> Kernel {
 /// [`copy`]'s. The stretch lies in one page of 4 KiB of title memory. [`on`]
 /// must have been asked.
 pub(crate) unsafe fn merge(title: *mut u8, now: *const u8, held: *mut u8, len: usize, take: bool) -> Merged {
-    let kernel = kernel();
     let mut out = Merged { there: true, ..Merged::default() };
     let mut at = 0;
     while at < len {
@@ -410,7 +320,7 @@ pub(crate) unsafe fn merge(title: *mut u8, now: *const u8, held: *mut u8, len: u
             unsafe {
                 std::ptr::copy_nonoverlapping(now.add(at), new.as_mut_ptr().add(into), n);
                 std::ptr::copy_nonoverlapping(held.add(at), old.as_mut_ptr().add(into), n);
-                let stuck = kernel(title.wrapping_add(at).wrapping_sub(into), new.as_ptr(), old.as_mut_ptr(), 1, &mut counts);
+                let stuck = victory_safe_merge(title.wrapping_add(at).wrapping_sub(into), new.as_ptr(), old.as_mut_ptr(), 1, &mut counts);
                 out.there &= stuck == 0;
                 let from = if stuck != 0 && take { new.as_ptr() } else { old.as_ptr() };
                 std::ptr::copy_nonoverlapping(from.add(into), held.add(at), n);
@@ -419,7 +329,7 @@ pub(crate) unsafe fn merge(title: *mut u8, now: *const u8, held: *mut u8, len: u
         } else {
             let blocks = left / 32;
             // SAFETY: whole blocks of the stretch.
-            let stuck = unsafe { kernel(title.add(at), now.add(at), held.add(at), blocks, &mut counts) };
+            let stuck = unsafe { victory_safe_merge(title.add(at), now.add(at), held.add(at), blocks, &mut counts) };
             if stuck != 0 {
                 out.there = false;
                 if take {
@@ -562,12 +472,7 @@ pub(crate) fn failing_exit(at: usize) -> Option<usize> {
         return Some(victory_safe_changed_failed as *const () as usize);
     }
     let (from, to) = (victory_safe_merge_at as *const () as usize, victory_safe_merge_after as *const () as usize);
-    if (from..to).contains(&at) {
-        return Some(victory_safe_merge_failed as *const () as usize);
-    }
-    // The loop that asks ahead leaves its failing exit where the plain one does.
-    let (from, to) = (victory_safe_merge_ahead_at as *const () as usize, victory_safe_merge_ahead_after as *const () as usize);
-    (from..to).contains(&at).then_some(victory_safe_merge_ahead_failed as *const () as usize)
+    (from..to).contains(&at).then_some(victory_safe_merge_failed as *const () as usize)
 }
 
 #[cfg(test)]
@@ -810,51 +715,9 @@ mod tests {
         }
     }
 
-    /// Round 35 (`VICTORY_LAND_AHEAD`): the loop that asks for its bytes ahead leaves the same
-    /// bytes in title memory, the same copies in `held`, and the same counts and return value as
-    /// the plain loop, over several alignments and lengths.
-    #[test]
-    fn the_ahead_kernel_leaves_the_same_bytes_and_counts() {
-        assert!(on());
-        for (at, len) in [(0usize, 4096usize), (4, 4064), (32, 4064), (0, 8192), (16, 64), (0, 32)] {
-            let title_len = len + 64;
-            let mut title = vec![0u8; title_len];
-            let mut now = vec![0u8; len];
-            for i in 0..title_len {
-                title[i] = (i.wrapping_mul(13) % 251) as u8;
-            }
-            for i in 0..len {
-                now[i] = (i.wrapping_mul(37) % 251) as u8;
-            }
-            let held: Vec<u8> = (0..len)
-                .map(|i| if i % 7 == 0 { now[i] } else { (i.wrapping_mul(31) % 241) as u8 })
-                .collect();
-            let mut results = Vec::new();
-            for (name, kernel) in kernels() {
-                let pages = Pages::new(1 << 14);
-                // SAFETY: committed memory of ours, and the vectors.
-                unsafe {
-                    std::ptr::copy_nonoverlapping(title.as_ptr(), pages.0, title_len);
-                }
-                let mut new = now.clone();
-                let mut old = held.clone();
-                let mut counts = [0u64; 2];
-                // SAFETY: committed memory of ours, and the vectors.
-                let stuck = unsafe { kernel(pages.0.add(at), new.as_ptr(), old.as_mut_ptr(), len / 32, &mut counts) };
-                // SAFETY: inside the allocation.
-                let there = unsafe { std::slice::from_raw_parts(pages.0, title_len) }.to_vec();
-                assert_eq!(stuck, 0, "{name} at {at} len {len}");
-                results.push((name, counts, there, old, new));
-            }
-            assert_eq!(results[0].1, results[1].1, "counts differ, at {at} len {len}");
-            assert_eq!(results[0].2, results[1].2, "title memory differs, at {at} len {len}");
-            assert_eq!(results[0].3, results[1].3, "the copies taken differ, at {at} len {len}");
-            assert_eq!(results[0].4, results[1].4);
-        }
-    }
-
     /// [`merge`] beside threads that write other dwords of the same memory:
-    /// none of their writes is lost or undone.    #[test]
+    /// none of their writes is lost or undone.
+    #[test]
     fn merges_undo_no_write_of_other_threads() {
         use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
         assert!(on());

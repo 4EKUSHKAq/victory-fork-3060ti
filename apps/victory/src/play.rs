@@ -630,10 +630,7 @@ fn settings(
         set("VICTORY_DLSS", "1");
         set("VICTORY_DLSS_MODE", dlss);
         set("VICTORY_STREAMLINE_DIR", &dir.to_string_lossy());
-        // Streamline's bookkeeping and its freeing run once a frame only when it sees the present:
-        // without this it logs "presentCommon() was not observed every frame" and frees nothing
-        // (Round 35: with it the error stays away, the frame time is the same, HANDOFF 67).
-        set("VICTORY_STREAMLINE_PRESENT", "1");
+
         if framegen {
             framegen_x = Some(times);
         } else if o.framegen_ready && !o.no_framegen_ready {

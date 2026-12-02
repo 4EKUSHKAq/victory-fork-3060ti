@@ -135,9 +135,21 @@ $exe = if ($Exe -ne '') { $Exe } else { Join-Path $repo 'target\release\victory.
 if (-not (Test-Path $exe)) { Write-Host "No $exe"; exit 2 }
 $running = Get-Process -Name victory -ErrorAction SilentlyContinue
 if ($running) { Write-Host "victory.exe is already running (pid $($running.Id -join ', '))"; exit 5 }
+# Round 35 (02.12): a run whose start took the system's commit charge to its limit froze the whole
+# PC (services stopped answering, forced power-off; see HANDOFF 68). The title's process commits some
+# 22-25 GB during a start. Refuse to start when the system has not room for that and a few GB more.
+$os = Get-CimInstance Win32_OperatingSystem
+$freeCommitGb = [math]::Round($os.FreeVirtualMemory / 1MB, 1)
+$freePhysGb = [math]::Round($os.FreePhysicalMemory / 1MB, 1)
+$commitLimitGb = [math]::Round($os.TotalVirtualMemorySize / 1MB, 1)
+if ($freeCommitGb -lt 18 -or $freePhysGb -lt 4) {
+    Write-Host ("not starting: the system has too little room for the title (free commit {0} of {1} GB, free physical {2} GB; wanted 18 and 4). Close the browsers and other big programs and try again." -f $freeCommitGb, $commitLimitGb, $freePhysGb)
+    exit 6
+}
 New-Item -ItemType Directory -Force $Logs | Out-Null
 
 function Log([string]$m) { "$((Get-Date).ToString('HH:mm:ss'))`t$m" | Out-File "$Logs\watch.log" -Append -Encoding utf8 }
+Log ("system room: free commit {0} of {1} GB, free physical {2} GB" -f $freeCommitGb, $commitLimitGb, $freePhysGb)
 
 # ---- same-scene saves: the snapshot in place before the start, the player's saves put back after ----
 function Robo-Mirror([string]$src, [string]$dst) {
@@ -222,10 +234,7 @@ try {
     if ($Dlss -ne 'off') {
         $settings.VICTORY_DLSS = '1'
         $settings.VICTORY_DLSS_MODE = $Dlss
-        # Streamline's bookkeeping and its freeing run once a frame only when it sees the present;
-        # without it the run logs "presentCommon() was not observed every frame" and frees nothing
-        # (Round 35, HANDOFF 67: with it the error stays away, the frame time is the same).
-        $settings.VICTORY_STREAMLINE_PRESENT = '1'
+
         if ($StreamlineDir -ne '') { $settings.VICTORY_STREAMLINE_DIR = $StreamlineDir }
     }
     foreach ($k in $More.Keys) { $settings[$k] = $More[$k] }

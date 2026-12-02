@@ -5865,7 +5865,7 @@ const READ_KINDS: [&str; 5] = [
 
 /// Since the last frame-rate line: microseconds of `title memory read` waits, by what was read.
 ///
-/// `LATE_STATS[13..]` counts how often each kind blocks a submission вЂ”about once a frame вЂ”while the wait they cause
+/// `LATE_STATS[13..]` counts how often each kind blocks a submission —about once a frame —while the wait they cause
 /// is 226-249 ms a frame, so the count says nothing about which kind owns the time. This does.
 static READ_WAITED: [std::sync::atomic::AtomicU64; READ_KINDS.len()] =
     [const { std::sync::atomic::AtomicU64::new(0) }; READ_KINDS.len()];
@@ -11887,7 +11887,7 @@ impl HostList {
     }
 
     /// For tests: whether the list's read-back wants a *fresh* target for
-    /// `resource` вЂ” one whose ticket has not gone stale. A stale target is
+    /// `resource` — one whose ticket has not gone stale. A stale target is
     /// one the title's memory reuse invalidated, which the list must
     /// re-register on the next write of `resource`.
     #[cfg(test)]
@@ -13507,13 +13507,8 @@ struct Batch {
     /// for every refresh of a submission was tens of millions of
     /// comparisons a frame.
     index: ByCopy<usize>,
-    /// Round 35: a copy's refreshes that lie far apart are copied as runs of
-    /// their own instead of one span `min..max` ([`refreshes_apart`]): the
-    /// pending run is copied at once, the far range kept. `runs` and `gap`
-    /// are read once a submission ([`Batch::reused`]), so `VICTORY_HOT_AB`
-    /// can flip them between its segments.
-    runs: bool,
-    gap: usize,
+    /// Consecutive-copy cache `(shadow_ptr, index_in_refreshes)` for [`Batch::add`].
+    last_add: (usize, usize),
     /// Staging buffers (by address) refreshed since the last title write,
     /// or due to be.
     textures: std::collections::HashSet<usize, std::hash::BuildHasherDefault<AddressHash>>,
@@ -13591,35 +13586,6 @@ mod batch_copy_tests {
         let mut batch = Batch { copy: Some((100, 200, 16)), ..Default::default() };
         assert!(!batch.join_copy((120, 220, 16)));
         assert_eq!(batch.copy, Some((100, 200, 16)));
-    }
-
-    /// Round 35 ([`refreshes_apart`]): two refreshes of one copy far apart are copied as runs of
-    /// their own - the pending run is copied when the far one comes - while a range nearer than the
-    /// gap still joins the run; with the switch off the old span `min..max` covers both again.
-    #[test]
-    fn a_copy_refreshed_far_apart_is_copied_in_runs_and_a_near_one_joins() {
-        use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc};
-        let base = unsafe { VirtualAlloc(std::ptr::null(), 1 << 20, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) } as usize;
-        assert_ne!(base, 0);
-        crate::shadow::register(base, base as u64, 1 << 20);
-        let Some(shadow) = crate::shadow::find(base as u64, 64) else {
-            return;
-        };
-        let far = base + (512 << 10);
-        let mut batch = Batch { runs: true, gap: 4096, ..Default::default() };
-        batch.add(&shadow, base, 64);
-        batch.add(&shadow, far, 64);
-        assert_eq!(batch.refreshes.len(), 1, "one run pending at a time");
-        assert_eq!((batch.refreshes[0].1, batch.refreshes[0].2), (far, far + 64), "the far range is kept on its own");
-        // A range 2 KiB past the pending run is nearer than the 4 KiB gap: one span again.
-        batch.add(&shadow, far + 64 + 2048, 64);
-        assert_eq!((batch.refreshes[0].1, batch.refreshes[0].2), (far, far + 64 + 2048 + 64));
-        // Off: the old behaviour, one span over both.
-        let mut old = Batch::default();
-        assert!(!old.runs);
-        old.add(&shadow, base, 64);
-        old.add(&shadow, far, 64);
-        assert_eq!((old.refreshes[0].1, old.refreshes[0].2), (base, far + 64));
     }
 }
 
@@ -13958,41 +13924,10 @@ fn wide_textures() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_WIDE_TEXTURES").is_none_or(|v| v != "0") && wide_refresh())
 }
 
-/// Whether a copy's refreshes that lie far apart are copied as runs of their own rather than one
-/// span `min..max` (`VICTORY_REFRESH_RUNS`, on; `0` is the behaviour before Round 35).
-///
-/// `Batch` merged every refresh of one copy into the span that covers them all, and the flush then
-/// copied the whole span: two asks of 4 KiB at the ends of a 64 MiB buffer copied 64 MiB, the bytes
-/// between them for nothing. With this on, a range that lies more than [`refresh_gap`] bytes from
-/// the run pending is added to a run of its own while the pending run is copied at once (the
-/// title's bytes are the same until a step writes them, and a refresh may come earlier:
-/// [`refresh_front`] does exactly that).
-fn refreshes_apart() -> bool {
-    std::env::var_os("VICTORY_REFRESH_RUNS").is_none_or(|v| v != "0")
-}
-
-/// The distance above which two refreshes of one copy are copied apart
-/// (`VICTORY_REFRESH_GAP_KB`, 64 KiB by default): ranges nearer than this still come as one span,
-/// which spares the extra call and keeps copies of one page in one place.
-fn refresh_gap() -> usize {
-    std::env::var("VICTORY_REFRESH_GAP_KB").ok().and_then(|v| v.trim().parse::<usize>().ok()).unwrap_or(64).saturating_mul(1024)
-}
-
 impl Batch {
     /// This thread's last one, emptied ([`SPARE_BATCH`]), or a new one.
     fn reused() -> Batch {
-        let mut batch = SPARE_BATCH.take().unwrap_or_default();
-        // Round 35: the switches that may change between `VICTORY_HOT_AB` segments, read once a
-        // submission (some 28 a frame): the file's value, else the environment's.
-        batch.runs = match crate::hot::over("VICTORY_REFRESH_RUNS") {
-            Some(v) => v.trim() != "0",
-            None => refreshes_apart(),
-        };
-        batch.gap = match crate::hot::over("VICTORY_REFRESH_GAP_KB").and_then(|v| v.trim().parse::<usize>().ok()) {
-            Some(kb) => kb.saturating_mul(1024),
-            None => refresh_gap(),
-        };
-        batch
+        SPARE_BATCH.take().unwrap_or_default()
     }
 
     /// Emptied (the room kept) for the thread's next submission.
@@ -14000,6 +13935,7 @@ impl Batch {
         self.flush_copy();
         self.refreshes.clear();
         self.index.clear();
+        self.last_add = (0, 0);
         self.textures.clear();
         self.texture_ranges.clear();
         self.due.clear();
@@ -14101,27 +14037,21 @@ impl Batch {
         {
             return;
         }
+        if self.last_add.0 == key && key != 0 && self.last_add.1 < self.refreshes.len() {
+            let r = &mut self.refreshes[self.last_add.1];
+            (r.1, r.2) = (r.1.min(address), r.2.max(end));
+            return;
+        }
         match self.index.get(&key) {
             Some(&at) => {
-                let (from, to) = (self.refreshes[at].1, self.refreshes[at].2);
-                // Round 35 ([`refreshes_apart`]): how far the new range lies from the run pending.
-                // Far apart, the pending run is copied now and the new range kept on its own,
-                // instead of one span that would copy the bytes between them for nothing.
-                let far = if end <= from { from - end } else if to <= address { address - to } else { 0 };
-                if self.runs && far > self.gap {
-                    if !(crate::watch::light() && shadow.nothing_new(from, to - from)) {
-                        Self::update(shadow, from, to);
-                    }
-                    let r = &mut self.refreshes[at];
-                    (r.1, r.2) = (address, end);
-                } else {
-                    let r = &mut self.refreshes[at];
-                    (r.1, r.2) = (from.min(address), to.max(end));
-                }
+                self.last_add = (key, at);
+                let r = &mut self.refreshes[at];
+                (r.1, r.2) = (r.1.min(address), r.2.max(end));
             }
             None => {
                 let at = self.refreshes.len();
                 self.index.insert(key, at);
+                self.last_add = (key, at);
                 self.refreshes.push((shadow.clone(), address, end));
             }
         }
@@ -14142,6 +14072,7 @@ impl Batch {
         let Some(at) = self.index.remove(&key) else {
             return;
         };
+        self.last_add = (0, 0);
         let (shadow, from, to) = self.refreshes.swap_remove(at);
         // The last entry took its place.
         if let Some(moved) = self.refreshes.get(at) {
@@ -14278,6 +14209,7 @@ impl Batch {
                 let (_, from, to) = self.refreshes[i];
                 if from < end && dst < to {
                     began.get_or_insert_with(std::time::Instant::now);
+                    self.last_add = (0, 0);
                     let (shadow, from, to) = self.refreshes.swap_remove(i);
                     self.index.remove(&(std::sync::Arc::as_ptr(&shadow) as usize));
                     if let Some(moved) = self.refreshes.get(i) {
@@ -14613,6 +14545,7 @@ impl Batch {
     fn flush(&mut self) {
         self.refresh_textures();
         self.index.clear();
+        self.last_add = (0, 0);
         if self.refreshes.is_empty() {
             return;
         }
@@ -18612,7 +18545,7 @@ fn defrag_buffer(
     made.ok_or_else(windows::core::Error::empty)
 }
 
-/// дєєи„ёй‡Ќе®љдЅЌдјљеђ€и®Ўж•°зљ„ GPU зј“е†ІеЊєпј›з¬¬дёЂж¬Ўз»‘е®ље‰Ќе…€ењЁеЅ“е‰Ќе€—иЎЁй‡Њжё…й›¶гЂ‚
+/// 人脸重定位会合计数的 GPU 缓冲区；第一次绑定前先在当前列表里清零。
 /// The face-relocation counter buffer. The first list to bind it copies zeros
 /// in before the dispatch, on that same list.
 pub(crate) fn bind_defrag_counter(list: &ID3D12GraphicsCommandList) -> Option<u64> {
@@ -20174,7 +20107,7 @@ mod refresh_tests {
     }
 
     /// Synthetic `Batch::refresh_front_spans` microbenchmark: 30 submissions
-    /// per frame Г— 200 spans per submission (6,000 spans/frame), ~83% clean
+    /// per frame × 200 spans per submission (6,000 spans/frame), ~83% clean
     /// no-op spans and ~17% dirty spans, across 40 frames (5 warmup + 35
     /// measured).
     #[test]

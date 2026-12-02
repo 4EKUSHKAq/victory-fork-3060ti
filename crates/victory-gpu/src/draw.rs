@@ -688,6 +688,17 @@ pub(crate) struct State {
     /// rest pipeline since replaced the pipeline and graphics root
     /// signature it bound (`crate::mesh_rest`).
     host_rests: u64,
+    /// With `VICTORY_STATE_FILTER`: what the host list was last given of the
+    /// title's root constants, per graphics/ compute and parameter, as a hash of
+    /// the dwords and their count (nothing: 0). Cleared when the list is given
+    /// another root signature, and with a new list: the host list has none then.
+    host_constants: [std::collections::HashMap<u32, (u64, u32)>; 2],
+    /// With `VICTORY_STATE_FILTER`: the views the host list was last given for the
+    /// title's vertex and index buffers (independent of the root signature).
+    host_ia: IaShadow,
+    /// With `VICTORY_STATE_FILTER`: calls the filter looked at until the state is
+    /// dropped, by kind (asked, the same again): constants, vertex, index buffers.
+    filter_calls: [u64; 6],
     /// Tables made afresh in this list: (table, slot count, contents) → first
     /// dynamic slot.
     fresh_tables: std::collections::HashMap<(u64, u32, u64), FreshTable, std::hash::BuildHasherDefault<crate::host::AddressHash>>,
@@ -741,8 +752,79 @@ pub(crate) struct State {
     pub(crate) bar: crate::barstat::Track,
 }
 
+/// With `VICTORY_STATE_FILTER`: the vertex and index buffer views the host list was last given
+/// (as the fields `D3D12_VERTEX_BUFFER_VIEW`/`D3D12_INDEX_BUFFER_VIEW` hold them).
+#[derive(Default)]
+struct IaShadow {
+    vertex: Option<(usize, [(u64, u32, u32); 32])>,
+    index: Option<(u64, u32, i32)>,
+}
+
+/// `VICTORY_STATE_FILTER`: 0 off (every call is made, as before), 1 the same calls are left out,
+/// 2 they are counted only (the A/B's counting arm). The idea is zivyn/codec-d--cool_fox's
+/// (`55269a23`, GPL-3.0 as this): a draw sets its root constants and vertex and index buffers
+/// on the host list, mostly to what the draw before it set.
+fn state_filter_mode() -> u8 {
+    #[cfg(test)]
+    {
+        let forced = TEST_FILTER.load(std::sync::atomic::Ordering::Relaxed);
+        if forced != u8::MAX {
+            return forced;
+        }
+    }
+    static MODE: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
+    *MODE.get_or_init(|| match std::env::var("VICTORY_STATE_FILTER").as_deref() {
+        Ok("1") => 1,
+        Ok("2") => 2,
+        _ => 0,
+    })
+}
+
+/// A test's `VICTORY_STATE_FILTER` in place of the environment's.
+#[cfg(test)]
+static TEST_FILTER: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(u8::MAX);
+
+/// A hash of a root parameter's constants and their number (`VICTORY_STATE_FILTER`): the same
+/// constants again are the same call.
+fn constants_hash(values: &[u32]) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    values.len().hash(&mut h);
+    values.hash(&mut h);
+    h.finish()
+}
+
+/// Calls the filter looked at over the run: asked and the same again, by kind (constants, vertex
+/// buffers, index buffers).
+static FILTER_CALLS: [std::sync::atomic::AtomicU64; 6] = [const { std::sync::atomic::AtomicU64::new(0) }; 6];
+
+/// The frame line's state-filter counters, over `frames`: what a frame asks for and how much of it
+/// the host list already had.
+pub(crate) fn state_filter_line(frames: f64) {
+    let mode = state_filter_mode();
+    if mode == 0 {
+        return;
+    }
+    let c: Vec<f64> = FILTER_CALLS.iter().map(|c| c.swap(0, std::sync::atomic::Ordering::Relaxed) as f64).collect();
+    let one = |asked: f64, same: f64| format!("{:.0} ({:.0}% the same again)", asked / frames, if asked > 0.0 { 100.0 * same / asked } else { 0.0 });
+    tracing::info!(
+        "calls to the host list per frame (VICTORY_STATE_FILTER={mode}: {}): root constants {}, vertex buffers {}, index buffers {}",
+        if mode == 2 { "counted only" } else { "the same ones are left out" },
+        one(c[0], c[1]),
+        one(c[2], c[3]),
+        one(c[4], c[5]),
+    );
+}
+
 impl Drop for State {
     fn drop(&mut self) {
+        if state_filter_mode() != 0 {
+            for (total, n) in FILTER_CALLS.iter().zip(&self.filter_calls) {
+                if *n > 0 {
+                    total.fetch_add(*n, std::sync::atomic::Ordering::Relaxed);
+                }
+            }
+        }
         crate::descriptor::release_dynamic_batch(&self.dynamic, true);
         for &(heap, id, first) in &self.shared {
             SharedTables::let_go(heap, id, first, true);
@@ -2071,6 +2153,7 @@ impl State {
         self.ambient_tables.clear();
         self.host_pipeline = 0;
         self.host_roots = [0; 2];
+        self.forget_constants();
         self.host_heaps = [0; 2];
         self.host_heaps_set = false;
         self.fresh_tables.clear();
@@ -2116,6 +2199,7 @@ impl State {
         self.ambient_tables.clear();
         self.host_pipeline = 0;
         self.host_roots = [0; 2];
+        self.forget_constants();
         self.host_heaps = [0; 2];
         self.host_heaps_set = false;
     }
@@ -2166,6 +2250,7 @@ impl State {
         self.host_rests = rests;
         self.host_pipeline = 0;
         self.host_roots[0] = 0;
+        self.forget_constants();
         if crate::mesh_rest::mode() == crate::mesh_rest::Mode::Draw && self.topology_set {
             self.set_topology(list, self.topology);
         }
@@ -2204,6 +2289,58 @@ impl State {
     #[cfg(test)]
     pub(crate) fn host_roots(&self) -> [usize; 2] {
         self.host_roots
+    }
+
+    /// Whether the host list is to be given `param`'s constants, `count` dwords hashed as `hash`
+    /// (it has others, or the filter is off). `VICTORY_STATE_FILTER`.
+    fn constants_changed(&mut self, compute: bool, param: u32, count: u32, hash: u64) -> bool {
+        let mode = state_filter_mode();
+        if mode == 0 {
+            return true;
+        }
+        let same = self.host_constants[usize::from(compute)].insert(param, (hash, count)) == Some((hash, count));
+        self.filter_calls[0] += 1;
+        self.filter_calls[1] += u64::from(same);
+        !(same && mode == 1)
+    }
+
+    /// Whether the host list is to be given these vertex buffers (it has others, or the filter is off).
+    fn vertex_changed(&mut self, views: &[D3D12_VERTEX_BUFFER_VIEW]) -> bool {
+        let mode = state_filter_mode();
+        if mode == 0 {
+            return true;
+        }
+        let mut now = [(0u64, 0u32, 0u32); 32];
+        for (n, v) in now.iter_mut().zip(views) {
+            *n = (v.BufferLocation, v.SizeInBytes, v.StrideInBytes);
+        }
+        let same = matches!(&self.host_ia.vertex, Some((count, had)) if *count == views.len() && had[..*count] == now[..*count]);
+        self.host_ia.vertex = Some((views.len(), now));
+        self.filter_calls[2] += 1;
+        self.filter_calls[3] += u64::from(same);
+        !(same && mode == 1)
+    }
+
+    /// As [`State::vertex_changed`], for the index buffer.
+    fn index_changed(&mut self, view: &D3D12_INDEX_BUFFER_VIEW) -> bool {
+        let mode = state_filter_mode();
+        if mode == 0 {
+            return true;
+        }
+        let now = (view.BufferLocation, view.SizeInBytes, view.Format.0);
+        let same = self.host_ia.index == Some(now);
+        self.host_ia.index = Some(now);
+        self.filter_calls[4] += 1;
+        self.filter_calls[5] += u64::from(same);
+        !(same && mode == 1)
+    }
+
+    /// The host list is given another root signature: its constants are none of what the
+    /// tracking says bound. `VICTORY_STATE_FILTER`.
+    fn forget_constants(&mut self) {
+        for constants in &mut self.host_constants {
+            constants.clear();
+        }
     }
 
     fn roots(&mut self, compute: bool) -> &mut Vec<Root> {
@@ -2437,6 +2574,7 @@ impl State {
         self.last_depth_state = 0;
         self.host_pipeline = 0;
         self.host_roots = [0; 2];
+        self.forget_constants();
         self.host_heaps = [0; 2];
         self.host_heaps_set = false;
         if self.topology_set {
@@ -2710,6 +2848,7 @@ impl State {
             self.host_list = list_now;
             self.host_pipeline = 0;
             self.host_roots = [0; 2];
+            self.forget_constants();
             self.host_heaps = [0; 2];
             self.host_heaps_set = false;
         }
@@ -2762,7 +2901,7 @@ impl State {
         }
         // SAFETY: an open list; the views name live host buffers.
         unsafe {
-            if count > 0 {
+            if count > 0 && self.vertex_changed(&views[..count]) {
                 l.IASetVertexBuffers(0, Some(&views[..count]));
             }
         }
@@ -2777,8 +2916,10 @@ impl State {
                 SizeInBytes: v.size.min(u32::try_from(shadow.left(v.address)).unwrap_or(u32::MAX)),
                 Format: DXGI_FORMAT(v.format as i32),
             };
-            // SAFETY: an open list; the view names a live host buffer.
-            unsafe { l.IASetIndexBuffer(Some(&view)) };
+            if self.index_changed(&view) {
+                // SAFETY: an open list; the view names a live host buffer.
+                unsafe { l.IASetIndexBuffer(Some(&view)) };
+            }
         }
         const RENDER_TARGET: u32 = 0x4;
         if !self.targets_synced {
@@ -2885,6 +3026,7 @@ impl State {
             self.host_heaps = self.heaps;
             self.host_heaps_set = true;
             self.host_roots = [0; 2];
+            self.forget_constants();
         }
         // The depth target a draw only tests, for the views of it that the
         // draw's shaders read (`readable`).
@@ -2917,6 +3059,7 @@ impl State {
                 }
             }
             self.host_roots[usize::from(compute)] = root;
+            self.forget_constants();
         }
         // By host object: a title pipeline released and another made at its
         // address is another host pipeline (the list keeps the old one).
@@ -3022,12 +3165,15 @@ impl State {
                     self.user.clear();
                     self.user.extend_from_slice(values);
                 }
-                // SAFETY: an open list; `values` covers the parameter.
-                unsafe {
-                    if compute {
-                        l.SetComputeRoot32BitConstants(param, dwords, values.as_ptr().cast(), 0);
-                    } else {
-                        l.SetGraphicsRoot32BitConstants(param, dwords, values.as_ptr().cast(), 0);
+                let hash = constants_hash(&values);
+                if self.constants_changed(compute, param, dwords, hash) {
+                    // SAFETY: an open list; `values` covers the parameter.
+                    unsafe {
+                        if compute {
+                            l.SetComputeRoot32BitConstants(param, dwords, values.as_ptr().cast(), 0);
+                        } else {
+                            l.SetGraphicsRoot32BitConstants(param, dwords, values.as_ptr().cast(), 0);
+                        }
                     }
                 }
             }
@@ -5142,6 +5288,7 @@ impl State {
         {
             self.host_pipeline = 0;
             self.host_roots[1] = 0;
+            self.forget_constants();
         }
         self.finish_depth_writes(list);
     }
@@ -6924,6 +7071,7 @@ impl State {
         let (mut table, scratch) = crate::indirect::open_batch(list, (id, &args.buffer), &argument_copies(args), wait)?;
         self.host_pipeline = 0;
         self.host_roots[1] = 0;
+        self.forget_constants();
         let at = table.place(id, offset, kind)?;
         self.batch = Some(Batch { table, scratch: scratch.clone(), wrote: false, anywhere: false });
         if batches() == 3 {
@@ -7119,6 +7267,7 @@ impl State {
                 };
                 self.host_pipeline = 0;
                 self.host_roots[1] = 0;
+                self.forget_constants();
                 self.window = windowed.then(|| Window {
                     copy: args.id(),
                     kind,
@@ -7273,6 +7422,7 @@ impl State {
             if self.ambient(list, p, role) {
                 self.host_pipeline = 0;
                 self.host_roots[1] = 0;
+                self.forget_constants();
             }
         }
         self.finish_depth_writes(list);
@@ -9961,5 +10111,46 @@ void cs(uint3 tid : SV_DispatchThreadID) {
         unsafe {
             VirtualFree(base as *mut _, 0, MEM_RELEASE);
         }
+    }
+}
+
+#[cfg(test)]
+mod state_filter_tests {
+    use super::*;
+
+    fn mode(m: u8) {
+        TEST_FILTER.store(m, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// Round 35 (`VICTORY_STATE_FILTER`): mode 2 counts every call and leaves none out; mode 1
+    /// leaves out the calls the list already has; other constants, views or a forgotten root
+    /// signature make it call again.
+    #[test]
+    fn the_filter_counts_and_leaves_out_only_what_the_list_already_has() {
+        let views = [D3D12_VERTEX_BUFFER_VIEW { BufferLocation: 0x1000, SizeInBytes: 64, StrideInBytes: 32 }];
+        let index = D3D12_INDEX_BUFFER_VIEW { BufferLocation: 0x2000, SizeInBytes: 128, Format: DXGI_FORMAT(28) };
+        mode(2);
+        let mut state = State::default();
+        assert!(state.constants_changed(false, 1, 2, 42), "mode 2 makes every call");
+        assert!(state.constants_changed(false, 1, 2, 42));
+        assert!(state.vertex_changed(&views), "mode 2 makes every call");
+        assert!(state.vertex_changed(&views));
+        assert!(state.index_changed(&index));
+        assert!(state.index_changed(&index));
+        assert_eq!(state.filter_calls, [2, 1, 2, 1, 2, 1], "the same ones are counted");
+        mode(1);
+        let mut state = State::default();
+        assert!(state.constants_changed(false, 1, 2, 42), "the first call is made");
+        assert!(!state.constants_changed(false, 1, 2, 42), "the same constants are left out");
+        assert!(state.constants_changed(false, 1, 2, 43), "other constants are made");
+        assert!(state.constants_changed(true, 1, 2, 42), "the compute lane has its own");
+        state.forget_constants();
+        assert!(state.constants_changed(false, 1, 2, 42), "after another root signature it is made again");
+        assert!(state.vertex_changed(&views));
+        assert!(!state.vertex_changed(&views));
+        assert!(state.vertex_changed(&views[..0]), "count zero is another call");
+        assert!(state.index_changed(&index));
+        assert!(!state.index_changed(&index));
+        mode(u8::MAX);
     }
 }

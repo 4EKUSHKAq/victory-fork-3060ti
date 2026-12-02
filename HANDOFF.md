@@ -3853,3 +3853,23 @@ v2026.11.30.01–.03 апстрим как раз влил пачку «стоп
 - **Состояние после отката:** дерево = `064a5a49` + этот docs-коммит; релиз пересобран (349 с, exe
   17 007 104 Б, SHA-256 `F41950E9598A474D4634A4AB8E598F7EF97E4379D29010332CA9EF20E953C195`,
   `build-r35-10.log`) — код идентичен проверенному (размер совпадает, откат байт-в-байт). Сейвы 15/15.
+
+### 65. Круг 17: порт `VICTORY_WAIT_NICE` (мягкие ожидания mwaitx-петель)
+
+- **Provenance:** `zivyn/codec-d--cool_fox` (GPL-3.0), коммит **`a23e380d`**: «a mwaitx that faults
+  pauses, yields, then sleeps 1 ms instead of being replaced by a pause that spins a whole wait».
+- **Проблема:** наш лоадер заменяет `mwaitx` на `pause` (3 байта, `wait_patch`), и петля ожидания
+  заголовка после этого крутится на полной скорости процессора; на консоли `mwaitx` усыпляет ядро до
+  записи/таймаута. На 6C/12T такая петля отнимает процессор у потока, готовящего кадр (в их замере одна
+  петля — 11 с из 30, 0,4 ядра, 20 % времени процессора заголовка).
+- **Порт:** `crates/victory-loader/src/console_insn.rs` (+~120 строк): гейт `VICTORY_WAIT_NICE=1` (по
+  умолчанию off, читается один раз), `ease(pass)` — 24 прохода `pause`, 24 — `SwitchToThread`, дальше
+  `Sleep(1)`; `next_pass` считает проходы одной петли (место + ≤4 мс), thread-local `WAITING`, счётчики
+  `YIELDED`/`SLEPT`; в ветке эмуляции `Monitorx|Mwaitx` при включённом гейте инструкция **не**
+  патчится, каждый проход идёт через `eased(rip)`. Тесты:
+  `a_wait_that_goes_on_is_eased_in_steps_and_a_new_wait_starts_again`,
+  `a_long_wait_costs_a_few_passes_of_processor_time_and_not_the_whole_wait` (300 мс петли дают <2 000
+  проходов вместо миллионов). `cargo test -p victory-loader --lib console_insn` — 12 passed.
+- **A/B (следующий шаг):** 2 прогона по 300 с: дефолт (off) против `-Set 'VICTORY_WAIT_NICE=1'`;
+  смотреть p50/p99, кадры >100/150 мс, CPU-время (в логе есть роль-строка/`threadcpu`), падения.
+- Сборка/полный прогон тестов — §65.1, итог A/B — §65.2.

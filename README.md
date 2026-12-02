@@ -11,16 +11,22 @@ as a record of what was measured there.
 | CPU | Intel Core i5-10600 (6 cores / 12 threads) |
 | RAM | 32 GB |
 | GPU | NVIDIA GeForce RTX 3060 Ti, **8 GB VRAM** |
-| Driver | 621.40 |
+| Driver | 621.47 (RTX 30 line; 621.40 was used through Round 34) |
 | OS | Windows 11 |
-| Profile | Xbox Series X, output 2560×1440; the 3D scene runs **1706×960** through the title's FidelityFX path at the **DLSS quality** scale, frame generation **off** |
+| Profile | Xbox Series X, output 2560×1440; the scene goes through **DLSS quality** (Streamline SDK 2.14.16, `sl.dlss` from `VICTORY_STREAMLINE_DIR`, not committed), frame generation **off** |
 
 An 8 GB card and a 6-core CPU behave differently from the 16–24 GB rigs most upstream reports use,
 so everything below is about this one.
 
-The base is upstream's release **`v2026.11.29.05` (`41adb551`)**, merged in Round 32. Its translator is
-unchanged, so the shader cache survives the update (no `victory shaders` re-run). Per-round history —
-which commits came from where, what was tried and reverted — is in [HANDOFF.md](HANDOFF.md), not here.
+The base is upstream's release **`v2026.11.30.03` (`5fabb46e`)**, merged in Round 34/35 together with
+all 22 releases and 801 merged pull requests in between. Its translator changed, so the shader cache was
+translated once more (`victory shaders --jobs 12`, 25 693 shaders) and the pipeline library was rebuilt by
+the runs. Per-round history — which commits came from where, what was tried and reverted — is in
+[HANDOFF.md](HANDOFF.md), not here.
+
+> The base repository, `trustno1-coder/VIctory-NVIDIA`, was taken down from GitHub by a DMCA notice on
+> 2026-12-01. This fork keeps the merged history (branch `nvidia-3060ti`); a local bundle of every ref is
+> kept outside the repository. No further base updates are possible from that source.
 
 ### What is tuned for an 8 GB card
 
@@ -55,11 +61,28 @@ which commits came from where, what was tried and reverted — is in [HANDOFF.md
 - **Never build pipelines offline** (`victory translate --pipelines`, `victory preload`): on driver
   621.40 prebuilt PSOs draw wrong lighting passes. The pipeline library is made by the runs themselves;
   only the *shader* cache is prepared offline.
+- **DLSS is really on in the measurements now**: until Round 35 the harness passed no
+  `VICTORY_STREAMLINE_DIR`, the layer's default path did not exist, and every run silently fell back to
+  the title's FidelityFX upscaling (`no sl.interposer.dll … DLSS stays off` in each log since Round 22).
+  Both `run-road.ps1` and `launch-game.ps1` now default to `C:\GTA6_Port\streamline\bin\x64` (outside the
+  repository); `-Dlss off` or `-StreamlineDir ''` gives the old way back. Numbers taken before this change
+  are not comparable with the ones below.
+- **Switches measured on the merged base and left off**: `VICTORY_SEND_BAR=1` (+41 % to the median frame,
+  20 frames over 150 ms against 5), and upstream PR #4876's guard batch/beside (+73 %, 10 frames over
+  150 ms against 0) — both reverted. `VICTORY_THIN=0` is now also the default in `play.rs` on CPUs of
+  12 logical processors or fewer; the F1 menu and `--set` still win.
+- **The texture pool is off on this card in the measurements too** (`VICTORY_TEXTURE_POOL=0`, a Round 35
+  A/B: the same frame time, 674–756 MiB less on the card), matching `play.rs`'s `POOL_MEMORY` rule for
+  8 GB cards.
 
-### Measured on this rig (same-scene A/B, driver 621.40)
+### Measured on this rig (same-scene A/B; Round 35 on driver 621.47 with DLSS quality — older rows were taken on 621.40 without DLSS)
 
 | What | Result |
 |---|---|
+| **Round 35 canonical 750-s run** (gameplay window 570–750 s, save v65, DLSS quality, texture pool off) | **84.7 ms p50**, p90 87.7, p99 88.0, worst 89.2, **0 frames over 100 ms, 0 over 150 ms**, 7 000–7 300 draws (11.5–12 fps), **VRAM peak 6 949 of 8 192 MB**, 0 crashes |
+| Round 35 `VICTORY_SEND_BAR=1` | **reverted**: 134.4 → 189.5 ms p50 (+41 %), frames over 150 ms 5 → 20; the card pinned at 7 729–7 750 MB |
+| Round 35 upstream PR #4876 (guard batch/beside) | **reverted**: 86.5 → 149.5 ms p50 (+73 %), frames over 150 ms 0 → 10 |
+| Round 35 `VICTORY_TEXTURE_POOL` 0 vs 1 | the same frame time (84.7 vs 84.2 ms p50), **VRAM peak 7 073 vs 7 747–7 829 MB** → pool off in the profile |
 | **Round 32 pair**, previous build vs current, fixed-scene 200-s windows, pooled by `draws` bucket | **8 000-draws bucket: 12.03 vs 15.16 µs/draw (−20.6 %)**, 7 000: 12.25 vs 15.48 (−20.9 %); frame 98.1 vs 120.9 ms p50, 10.2 vs 8.3 fps, `preparing` 71.7 vs 72.1 ms, **copy-back 25.5 vs 21.3 ms (open item)**, frames over 100 ms 24 of 65 vs 85 of 87, VRAM median 6 686 vs 6 560 MB, 0 crashes |
 | 750 s control run (gameplay window 570–750 s) | **80.1 ms p50, 12 fps p50**, 4 435 draws p50, **VRAM peak 7 626 MB**, 0 crashes |
 | Manual session in the city (heavy safehouse scene) | 7 fps p50 / 136.7 ms p50 at 9 943 draws p50, VRAM peak 7 620 MB, 0 crashes |

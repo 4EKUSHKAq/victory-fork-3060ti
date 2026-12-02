@@ -119,6 +119,18 @@ stutters and can draw black; it is not a measurement run. The scripts keep the t
 in the normal z-order (no always-on-top, no injected physical input); `run-road.ps1` drives the menus
 only through the layer's own `VICTORY_KEYS` injection.
 
+### Reading the numbers
+
+- **Frame windows:** `scripts/3060ti/analyse-runs.ps1 -List arms.txt` sums the engine's own frame lines
+  per run: `p50/p90/p99`, the worst frame, frames over 100 and over 150 ms, the average draws and the
+  `preparing` stages, plus the paired delta against the first arm. The window is chosen by the log
+  timestamp, default `world+90 … world+205 s` (AGENTS.md 18); `arms.txt` holds `NAME=<run log dir>` lines.
+- **One run, both arms:** `VICTORY_HOT_AB=<file>` (`scripts/3060ti/flip-hot.ps1` writes it every 25 s)
+  flips a switch that reads through `crate::hot::over` between segments of a single run, so the scene
+  cannot drift between the arms; the layer logs each segment's median and p90 (`hot-ab: segment …`).
+- **Beware:** numbers taken before Round 35 were measured **without DLSS** (the harness did not pass
+  `VICTORY_STREAMLINE_DIR`, see above) and are not comparable with the tables here.
+
 ### Recommended F1 menu settings (the file is the user's; the launcher never overwrites it)
 
 `CONSOLE = SERIES X` · `PICTURE = 1920X1080 TO 2560X1440` · `DLSS = QUALITY` ·

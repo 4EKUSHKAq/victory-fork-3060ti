@@ -906,29 +906,36 @@ mod tests {
 
     /// A thread that runs a wait loop through `eased` spends little processor time once the loop
     /// has gone on for a while, and the wait it stands for still ends (the loop looks again after
-    /// each pass).
+    /// each pass). Not timed by the wall clock: under a loaded build the sleeper's 1 ms and the
+    /// settler's own sleep stretch, so the loop is let through the spin and yield passes and then
+    /// settled, which is about a millisecond of its sleeping.
     #[test]
     fn a_long_wait_costs_a_few_passes_of_processor_time_and_not_the_whole_wait() {
-        let flag = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+        let flag = std::sync::Arc::new(AtomicBool::new(false));
+        let passes = std::sync::Arc::new(AtomicU32::new(0));
         let waiter = {
-            let flag = flag.clone();
+            let (flag, passes) = (flag.clone(), passes.clone());
             std::thread::spawn(move || {
-                let begun = std::time::Instant::now();
-                let mut passes = 0u32;
-                while !flag.load(std::sync::atomic::Ordering::Acquire) {
+                while !flag.load(Ordering::Acquire) {
                     eased(0x4242);
-                    passes += 1;
+                    passes.fetch_add(1, Ordering::Relaxed);
                 }
-                (begun.elapsed(), passes)
             })
         };
-        std::thread::sleep(std::time::Duration::from_millis(300));
-        flag.store(true, std::sync::atomic::Ordering::Release);
-        let (took, passes) = waiter.join().unwrap();
-        assert!(took >= std::time::Duration::from_millis(300), "{took:?}");
-        // A spinning loop makes millions of passes in 300 ms; this one slept from its 49th on.
-        assert!(passes < 2_000, "{passes} passes");
+        // Let the loop go past the spin and the yield passes: a loop that sleeps makes a pass every
+        // millisecond or so.
+        let mut waited = 0u32;
+        while passes.load(Ordering::Relaxed) <= SPIN_PASSES + YIELD_PASSES && waited < 5_000 {
+            std::thread::sleep(std::time::Duration::from_millis(1));
+            waited += 1;
+        }
+        flag.store(true, Ordering::Release);
+        waiter.join().unwrap();
+        let passes = passes.load(Ordering::Relaxed);
         assert!(passes > SPIN_PASSES + YIELD_PASSES, "{passes} passes");
+        // A spinning loop makes tens of thousands of passes in the same time.
+        assert!(passes < SPIN_PASSES + YIELD_PASSES + 200, "{passes} passes");
     }
 
     #[test]

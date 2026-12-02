@@ -222,6 +222,10 @@ try {
     if ($Dlss -ne 'off') {
         $settings.VICTORY_DLSS = '1'
         $settings.VICTORY_DLSS_MODE = $Dlss
+        # Streamline's bookkeeping and its freeing run once a frame only when it sees the present;
+        # without it the run logs "presentCommon() was not observed every frame" and frees nothing
+        # (Round 35, HANDOFF 67: with it the error stays away, the frame time is the same).
+        $settings.VICTORY_STREAMLINE_PRESENT = '1'
         if ($StreamlineDir -ne '') { $settings.VICTORY_STREAMLINE_DIR = $StreamlineDir }
     }
     foreach ($k in $More.Keys) { $settings[$k] = $More[$k] }

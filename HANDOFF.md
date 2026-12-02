@@ -3924,3 +3924,17 @@ v2026.11.30.01–.03 апстрим как раз влил пачку «стоп
   `presentCommon` каждый кадр; на кадр не влияет, ERROR убирает). Код: `run-road.ps1` (строка в
   DLSS-блоке) и `play.rs` (при `dlss_on`, до F1/`--set`), затем `cargo check`+тесты+сборка и
   подтверждающий прогон — следующий шаг (§67.1).
+
+### 67.1. Профиль: `VICTORY_STREAMLINE_PRESENT=1` включён по умолчанию
+
+- **Код:** `scripts/3060ti/run-road.ps1` — в блоке `if ($Dlss -ne 'off')` строка
+  `$settings.VICTORY_STREAMLINE_PRESENT = '1'` (до `$More`/`$Set`, так что A/B возможен
+  `-Set 'VICTORY_STREAMLINE_PRESENT=0'`); `apps/victory/src/play.rs` — `set("VICTORY_STREAMLINE_PRESENT",
+  "1")` в DLSS-ветке (меню и `--set` всё равно перекрывают, F1-строки у этого ключа нет).
+- **Тесты/сборка:** `cargo check --workspace` = 0; полный `cargo test --workspace -- --test-threads=1` —
+  0 failed (`audit\round35\test-r35-11.log`; тест WAIT_NICE переписан без гонки с загрузкой CPU:
+  ждёт проходы счётчиком, а не 300 мс по часам); релиз: **371 с**, exe 17 007 616 Б, SHA-256
+  **`F6E03C7209609442846CCB3E5D6472A13ABFB78172B148C34D01F47CFD221F5D`**
+  (`audit\round35\build-r35-12.log`).
+- **Подтверждение:** короткий прогон на новом exe **без** `-Set` — ожидается: ERROR `presentCommon`
+  отсутствует, `DLSS per frame: 1.00 upscalings`, p50 ~85 мс, кадров >100 мс 0.
